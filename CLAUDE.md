@@ -11,7 +11,8 @@ zeapo/claude-code-mods`.
 - After a change, run `claude plugin validate mods/<name>`,
   `claude plugin validate .` and `claude plugin test mods/<name>`.
 - Raise `version` in the mod's `plugin.json` with a change that installed
-  copies should receive.
+  copies should receive. Once that commit is pushed, tag the release with
+  `claude plugin tag mods/<name> --push` (it creates `<name>--v<version>`).
 - Add a row for a new mod to the table in `README.md`, and a section of its
   own.
 - Give a new mod an entry in `.claude-plugin/marketplace.json` (`source`
