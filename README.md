@@ -52,6 +52,7 @@ edit.
 | Mod | What it does |
 | --- | --- |
 | [`effort-router`](#effort-router) | Runs the main loop at low effort on discussion, at xhigh effort on design and at high effort on implementation, which it hands to an implementer agent. |
+| [`atelier`](#atelier) | Turns a session into a software factory: the main loop is your design lead, and an orchestrator keeps implementers and testers, who cannot talk to each other, in step until the tests pass and reviewers report back. |
 
 ## effort-router
 
@@ -159,6 +160,245 @@ Efforts are `low`, `medium`, `high`, `xhigh` or `max`; models are an alias
 changed, so its prompt cache is kept across modes. The sub model runs the
 implementer and nothing else: other subagents (Explore, general-purpose, a
 reviewer) keep their own model and effort.
+
+## atelier
+
+atelier turns a session into a small software factory. You talk to one agent,
+the design lead, which is the main loop. It brainstorms with you, writes the
+design down as a spec and calls in critics when the design deserves a second
+opinion. Once you agree to the spec, an orchestrator builds it in the
+background with teams that cannot talk to each other: implementers write the
+code and never the tests, testers write the tests from the same spec, at the
+same time, and never the code. The orchestrator runs the tests, tells each team what failed
+and repeats until they pass, then starts reviewers whose reports come back to
+the lead, and so to you. The code is in [`mods/atelier`](mods/atelier).
+
+```
+you ── design lead (main loop) ──┬── critics            design: read the spec, one angle each
+                                 │
+                                 └── orchestrator ──┬── implementers ┐ build: one spec, separate
+                                       (background) ├── testers      ┘ files, no contact
+                                                    ├── your own build teams
+                                                    └── reviewers     review: report to the lead
+```
+
+### How it works
+
+1. `/atelier on` makes the main loop the design lead for the session. It
+   is given its brief once, and each of your messages then carries one line
+   saying where things stand. Without the command the session is an ordinary
+   one, and effort-router acts as usual.
+2. **Design.** The lead works the design out with you and writes it to
+   `.atelier/specs/<slug>.md`, with the other artifacts of the design beside it in
+   `.atelier/specs/<slug>/`: diagrams, the decisions taken and what was rejected,
+   the questions still open. It dispatches agents of the design teams
+   (`atelier:critic`, and any design team of your own) when the design is
+   complex or when you ask, more of them for a harder design, and brings back
+   what they find. A design team's `min` is how many of its agents a spec must
+   have been through before a run can start; its `max` is how many may read at
+   once.
+3. **Contract.** The spec ends with an interface contract cut into tasks: for
+   each, the names, the signatures and the behaviour, and for each build team
+   its files. Teams that cannot talk only meet if the contract is exact. A task
+   is one card of the board.
+4. **Build.** The lead calls `start` with the spec and the tasks; you are
+   asked to allow it, as for any tool that writes. An orchestrator starts in
+   the background and dispatches the build teams, each agent given the spec and
+   its own files of its tasks. It chooses how many agents a team gets, within
+   the team's `min` and `max`. When all have reported it runs
+   the tests, decides for each failure which team departs from the spec,
+   wakes that team's agent with what failed, and runs the tests again. A task
+   gets `max_rounds` rounds of feedback; past that the orchestrator must ask.
+5. **Questions.** What the spec does not settle goes up to the lead as a
+   message, while the orchestrator waits. The lead answers from the spec or
+   asks you, then passes the answer down. You stay free to talk to the lead
+   the whole time.
+6. **Review.** Once the tests pass the orchestrator starts the review teams:
+   a full review runs each at its `max`, a light one, for a small change, at
+   its `min`. Their reports do not go to the orchestrator: the mod gathers
+   them into one message for the lead, which goes through them with you. A
+   fix is a new run on the tasks concerned.
+
+The teams are kept apart by hooks, not by their prompts alone:
+
+- No agent of a run can message another agent, and none can start one.
+- No build team can write a path another team owns. A team owns the globs of
+  its `paths` and the files its tasks give it; a path several teams claim
+  goes to the one declared last, so a test beside the code is a test. What a
+  team finds wrong in another's file goes in its report, to the orchestrator.
+- No agent of a run writes `.atelier/runs/`.
+
+Reading is open: every agent can read every file of the project. The teams
+are kept apart by what they can say to each other, not by what they can see.
+The write guard is on the file tools; a shell command is not judged.
+
+A build team's agents work in the background, so by default their file edits
+are accepted without a question (`permission_mode: acceptEdits`), each held to
+its team's files by the guards above; you allow the run itself when the lead
+starts it. Set `permission_mode: default` on a team to be asked instead.
+
+The orchestrator reads files but writes none: it acts through its own tools
+(`dispatch`, `run_tests`, `mark`, `feedback`, `escalate`, `review`).
+
+### Commands
+
+| Command | What it does |
+| --- | --- |
+| `/atelier on` | The main loop becomes the design lead for this session |
+| `/atelier off` | Back to an ordinary session; a run under way goes on |
+| `/atelier`, `/atelier status` | The subject, the teams, the run's phase, each task, the agents running, the questions waiting |
+| `/atelier board` | Opens the board in the browser |
+| `/atelier focus [#ref] [title]` | Sets the subject the band shows; alone, clears it |
+| `/atelier init` | Writes `.atelier/atelier.yml` from the toolchains found in the project, and `.atelier/.gitignore`. An existing file is left alone; `/atelier init force` writes it again |
+| `/atelier reload` | Reads `.atelier/atelier.yml` again |
+| `/atelier stop` | Stops the run: the orchestrator is told at its next tool call; an agent mid-task finishes its turn |
+
+### What it shows
+
+While atelier is on, two rows sit above the prompt: who you are talking to
+and on what, then where the work stands.
+
+```
+ ATELIER  design lead · #123 Retry policy for the HTTP client
+✓ design ─ ● build ─ ○ review ─ ○ done   ▰▰▰▱▱▱▱▱▱▱ 2/7 green · 2 failing · 1 blocked · 3 agents at work · 1 question for you
+```
+
+The subject is the lead's to keep true: it sets it as soon as it knows what
+the session is about, with the issue, ticket or branch when there is one, and
+again when it changes. `/atelier focus` sets it by hand.
+
+`/atelier board` opens `.atelier/runs/board.html`, a page the mod rewrites at
+each change and that reloads by itself: the steps, a progress bar, one column
+per state (Backlog, In progress, Ready to test, Failing, Passing, Blocked)
+with a card per task showing each team's progress and the round it is at,
+then the questions, the agents and what they are on, the reviews and the
+activity log. The same state is in `.atelier/runs/<run>/state.json`, and the
+reviews in `.atelier/runs/<run>/review.md`.
+
+### Options
+
+A project needs no setup: with no config file, `/atelier on` reads the
+project's toolchains off its manifests and sets the tests, the paths and the
+tester teams from them (see [Detection](#detection)). `/atelier init` writes
+that same config to `.atelier/atelier.yml`, with every key and what it means,
+for you to change; from then on the file is what counts. The mod has no row
+in `/config`. The file and `.atelier/specs/` are meant to be committed;
+`.atelier/runs/` is kept out of git by a `.atelier/.gitignore` the mod writes. A key left out keeps its default, and a
+key or value the mod cannot read is named by `/atelier status`.
+
+| Key | Default | Meaning |
+| --- | --- | --- |
+| `test.command` | detected | Runs the tests, through `sh -c` from the project's root. With none here and none on a team, the orchestrator asks for one |
+| `test.task_command` | detected | The same for one task; `{paths}` is replaced by its test files |
+| `test.timeout_seconds` | `600` | Ten minutes at most |
+| `max_rounds` | `3` | Rounds of feedback a task may get before the orchestrator must ask |
+| `agent_timeout_minutes` | `60` | How long the orchestrator waits for one agent's report |
+| `board.refresh_seconds` | `3` | How often the board reloads |
+| `lead.prompt` | empty | Added to the design lead's brief. Its model and effort are the session's |
+| `orchestrator` | | `model`, `effort`, `prompt`, `permission_mode`, as for a team |
+| `teams.<name>` | | One team; see below |
+
+A team works at one stage. Four ship with the mod, and any other name under
+`teams` is a team of your own: it either extends one of the four
+(`extends: testers`) or has a `stage` and a `prompt` of its own:
+
+| Team | Stage | `min`-`max` | What it does |
+| --- | --- | --- | --- |
+| `critics` | design | 0-3 | Challenge the spec, one angle each: feasibility, simplicity, contract |
+| `implementers` | build | 1-2 | Write the code of every task, never the tests |
+| `testers` | build | 1-2 | Write the tests of every task, never the code |
+| `reviewers` | review | 1-3 | Read the result, one angle each: spec, correctness, tests |
+
+| Team key | Meaning |
+| --- | --- |
+| `stage` | `design`, `build` or `review`. Fixed for the four built-in teams |
+| `extends` | For a team of your own: the built-in team whose stage, instructions and bounds it takes, with its own `paths`, and its `prompt` added. This is how a project has one tester team per toolchain |
+| `min`, `max` | The fewest and the most agents of the team at once, 0 to 8. `max: 0` turns the team off. Design: `min` is how many must have read a spec before a run starts. Build: the orchestrator picks a number between the two, one agent per task at most. Review: a light review runs `min`, a full one `max` |
+| `model` | An alias (`haiku`, `sonnet`, `opus`) or a full id; empty is the session's subagent default |
+| `effort` | `low`, `medium`, `high` (the default), `xhigh` or `max` |
+| `prompt` | Added to a built-in team's instructions; the instructions of a team of your own |
+| `description` | One line the lead and the orchestrator read to know what the team is for |
+| `permission_mode` | How its agents' permission asks are decided: `default`, `acceptEdits`, `plan`, `auto`, `dontAsk`, `bypassPermissions`, or `""` for the session's. A build team has `acceptEdits` unless set, the others the session's |
+| `paths` | Build: the globs the team owns, which no other team writes |
+| `test` | Build: `command` and `task_command` of the team's own. A run of the tests is the project's `test.command`, then each team's; one task's tests are those of its teams |
+| `angles` | Design and review: a list of `name` and `focus`, one agent per angle. With none, each agent reads with the team's instructions alone |
+| `tools`, `disallowed_tools` | The only tools its agents may call, and tools withheld from them |
+
+A build team of your own takes part in a task only when the task gives it
+files; implementers and testers take part in every task. For example, a
+documentation team on a cheaper model and a security review:
+
+```yaml
+test:
+  command: npm test
+teams:
+  implementers: { max: 3, model: opus, effort: xhigh }
+  critics: { min: 1 }            # every spec is read by a critic before it is built
+  docs:
+    stage: build
+    description: Write the user documentation of each task.
+    prompt: Write or update the page of each task under docs/, from the contract.
+    min: 0
+    max: 1
+    model: sonnet
+    effort: medium
+    paths: ["docs/**"]
+  security:
+    stage: review
+    description: Read the change for security problems.
+    prompt: Look for injection, missing authorisation checks and secrets in the code.
+    max: 1
+```
+
+### Detection
+
+The mod looks four folders deep for manifests, leaving out what is fetched or
+built (`node_modules`, `target`, `dist`, hidden folders), and reads off each:
+
+| Toolchain | Recognised by | Tests |
+| --- | --- | --- |
+| Node | `package.json` | its `test` script through npm, pnpm, yarn or bun (by lock file); vitest, jest, mocha, ava or playwright run directly where there is no script, and a bare `vitest` script is run once rather than watched |
+| Deno | `deno.json` | `deno test`, or its `test` task |
+| Rust | `Cargo.toml` | `cargo test`, or `cargo nextest run` with a nextest config |
+| Python | `pyproject.toml`, `setup.py`, `requirements.txt`, `Pipfile` | pytest where it is declared, else Django's or unittest's, through uv, poetry, pdm or pipenv (by lock file) |
+| Go | `go.mod` | `go test ./...` |
+| JVM | `pom.xml`, `build.gradle` | Maven or Gradle, by the wrapper where there is one |
+| .NET | `*.sln`, `*.csproj` | `dotnet test` |
+| PHP | `composer.json` | Pest or PHPUnit |
+| Ruby | `Gemfile` | RSpec, or the Rails or rake tests |
+| Claude Code plugins | `.claude-plugin/plugin.json`, or a marketplace of them | `claude plugin validate` and `claude plugin test` on each plugin, as one toolchain |
+| Elixir, Swift, Dart, CMake | `mix.exs`, `Package.swift`, `pubspec.yaml`, `CMakeLists.txt` | `mix test`, `swift test`, `dart test` or `flutter test`, `ctest` after a build |
+
+A manifest under another of its family (a workspace's member, a module of a
+build) belongs to that one, and a `package.json` that only holds tooling is
+passed over. Where nothing is recognised, a `test` target in a `Makefile` or
+a `justfile` gives the test command, and the rest keeps its defaults.
+
+- **One toolchain.** `test.command` is its command, the implementers own
+  its code folders, and the testers own its test files and are told its
+  framework.
+- **Several toolchains.** The implementers own the code of all of them. Each
+  toolchain has a tester team of its own (`testers-rust`, `testers-node`,
+  ...) that extends the testers, owns that toolchain's test files and holds
+  its test command, run from its folder; the built-in `testers` team is
+  off. The lead gives each task the tester team of the toolchain it touches,
+  and a task with none is refused.
+
+`/atelier status` shows what was found and the commands the tests run with.
+What the mod read is a starting point: a project laid out otherwise sets its
+`paths` and commands in the file.
+
+The three stages and their order are fixed: the YAML sets who works at each,
+not the workflow itself.
+
+### Limits
+
+- A reload of the mod while a run is under way loses what the orchestrator's
+  tool calls wait on: a call then answers at `agent_timeout_minutes`. Start a
+  new run rather than editing the mod mid-run.
+- One run at a time in a session.
+- A run spends many agents' worth of tokens; the teams' `max`, models and
+  efforts are where to hold that down.
 
 ## Adding a mod
 
