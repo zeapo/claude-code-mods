@@ -1,0 +1,11 @@
+{
+  "name": "atelier",
+  "version": "0.1.0",
+  "description": "A software factory in one session: the main loop is your design lead, critics challenge the design, and an orchestrator keeps implementers and testers, who cannot talk to each other, in step until the tests pass and reviewers report back, with a live HTML board and a per-project YAML for the teams.",
+  "author": {
+    "name": "Zenadi"
+  },
+  "license": "MIT",
+  "repository": "https://github.com/zeapo/claude-code-mods",
+  "types": "./types/index.d.ts"
+}
