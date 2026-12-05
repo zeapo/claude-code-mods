@@ -7,6 +7,7 @@ import { DEFAULT_CONFIG, GLOBAL_TEMPLATE, portable, TEMPLATE, agentName, parseCo
 import { detect } from '../hooks/detect'
 import { parseDiff } from '../hooks/diff'
 import { globToRegExp, ownerOf, relativeTo } from '../hooks/globs'
+import { sortReview } from '../hooks/prompts'
 import type { Run, Task } from '../types'
 
 const TASK: Task = {
@@ -816,7 +817,6 @@ test('a run goes from dispatch to green tests to the reviews, each team on its o
   const reviewing = $.tool.call(call('review', { summary: 'One round on T1.', depth: 'light' }, orchestrator))
 
   await engine.tick()
-  expect(String((await reviewing).result).includes('1 reviewer started')).toBe(true)
   expect(engine.agent('reviewers:spec')).toBe(undefined)
 
   const reviewer = engine.agent('atelier security')
@@ -824,8 +824,10 @@ test('a run goes from dispatch to green tests to the reviews, each team on its o
   expect(reviewer?.type).toBe('atelier:security')
   expect(reviewer?.prompt.includes('One round on T1.')).toBe(true)
 
-  // The reviewers' reports reach the lead in one message of the mod's.
+  // The review call waits on the reviewers. A report that asks for no quick
+  // fix is the lead's whole, in one message of the mod's.
   expect((await $.agent.report(report(reviewer?.agentId ?? '', 'atelier:security', 'No injection found.'))).consumed).toBe('atelier hands the reviews to the design lead in one message')
+  expect(String((await reviewing).result).includes('1 reviewer read the result and asked for no quick fix')).toBe(true)
   await engine.tick()
   expect(engine.prompts.at(-1)?.includes('## security (completed)\n\nNo injection found.')).toBe(true)
 
@@ -856,6 +858,103 @@ test('a run goes from dispatch to green tests to the reviews, each team on its o
   expect(rows.includes('2/2 green')).toBe(true)
   expect(rows.includes('✓ done')).toBe(true)
   await ui.unmount()
+})
+
+test('a review is read by its two headings, and one that is not sorted is the lead\'s whole', () => {
+  expect(sortReview('## Quick fixes\n- a\n\n## For the design lead\n- b')).toEqual({ quick: '- a', lead: '- b' })
+  // The headings are known under another level, in bold, in the singular; a part with nothing in it is empty.
+  expect(sortReview('Intro.\n\n### **Quick Fix**:\nNone.\n\n## For the lead\n- b\n### detail\nmore')).toEqual({ quick: '', lead: 'Intro.\n\n- b\n### detail\nmore' })
+  expect(sortReview('No injection found.')).toEqual({ quick: '', lead: 'No injection found.' })
+})
+
+test('the reviewers sort what they find: the quick fixes go back to the orchestrator, the rest to the lead', async ($, on) => {
+  const engine = world(on, {
+    '.atelier/atelier.yml': 'test: { command: npm test }\nmax_rounds: 1\nteams: { implementers: { max: 1 }, testers: { max: 1 }, reviewers: { max: 2 } }',
+    '.atelier/specs/retry.md': '# Retry',
+  })
+  const toLead = () => engine.prompts.filter(prompt => prompt.includes('is built and its tests pass'))
+  const feedback = (message: string) => call('feedback', { items: [{ team: 'implementers', task_ids: ['T1'], message }] }, orchestrator)
+
+  await $.session.start({ cwd: '/proj', surface: 'terminal', isInteractive: true })
+  await $.command.run(command('on'))
+
+  const starting = $.tool.run({ ...(START as object), tasks: [{ id: 'T1', title: 'Retry policy', contract: 'retry(fn, times)', paths: { implementers: ['src/retry.ts'], testers: ['tests/retry.test.ts'] } }] } as never)
+
+  await engine.tick()
+  await starting
+
+  const orchestrator = engine.agent('orchestrator')?.agentId ?? ''
+  const dispatched = $.tool.call(call('dispatch', {}, orchestrator))
+
+  await engine.tick()
+
+  const impl = engine.agent('implementers-1')?.agentId ?? ''
+
+  await $.agent.report(report(impl, 'atelier:implementer', 'wrote src/retry.ts'))
+  await $.agent.report(report(engine.agent('testers-1')?.agentId ?? '', 'atelier:tester', 'wrote the tests'))
+  await dispatched
+
+  // The build spends the one round the task has.
+  const fed = $.tool.call(feedback('retry(fn, 2) called fn once.'))
+
+  await engine.tick()
+  await $.agent.report(report(impl, 'atelier:implementer', 'fixed the loop'))
+  await fed
+  await $.tool.call(call('run_tests', {}, orchestrator))
+
+  const reviewing = $.tool.call(call('review', { summary: 'One round on T1.' }, orchestrator))
+
+  await engine.tick()
+
+  const [spec, correctness] = [engine.agent('reviewers:spec'), engine.agent('reviewers:correctness')]
+
+  expect([spec?.type, correctness?.type]).toEqual(['atelier:reviewer', 'atelier:reviewer'])
+  // Each reviewer is told the two headings its report is read by.
+  expect([...engine.files.values()].some(text => text.includes('# Instructions') && text.includes('## Quick fixes\nWhat goes straight back to the orchestrator') && text.includes('## For the design lead\n'))).toBe(true)
+
+  await $.agent.report(
+    report(spec?.agentId ?? '', 'atelier:reviewer', ['## Quick fixes', '- src/retry.ts:12 leaves a console.log behind.', '', '## For the design lead', '- The spec does not say whether times counts the first call.'].join('\n')),
+  )
+  await engine.tick()
+  // Nothing goes anywhere while a reviewer still reads.
+  expect(toLead()).toEqual([])
+  expect((await $.agent.report(report(correctness?.agentId ?? '', 'atelier:reviewer', '## Quick fixes\nNone.\n\n## For the design lead\nNone.'))).consumed).toBe('atelier hands the reviews to the design lead in one message')
+
+  // The review call returns the quick fixes, and those alone.
+  const asked = String((await reviewing).result)
+
+  expect(asked.includes('### reviewers:spec\n\n- src/retry.ts:12 leaves a console.log behind.')).toBe(true)
+  expect(asked.includes('times counts the first call')).toBe(false)
+  expect(asked.includes('reviewers:correctness')).toBe(false)
+
+  // The lead hears nothing while the orchestrator has them made.
+  await engine.tick()
+  expect(toLead()).toEqual([])
+  expect(String((await $.tool.call(call('status'))).result).includes('): review,')).toBe(true)
+
+  // The review gives the task one round more, and no second one.
+  const fixing = $.tool.call(feedback('Remove the console.log at src/retry.ts:12.'))
+
+  await engine.tick()
+  expect(engine.messages.at(-1)?.text.includes('Remove the console.log at src/retry.ts:12.')).toBe(true)
+  await $.agent.report(report(impl, 'atelier:implementer', 'removed it'))
+  expect(String((await fixing).result).includes('removed it')).toBe(true)
+  expect((await $.tool.call(feedback('again'))).deny?.includes('Leave what is left to fix there to the design lead')).toBe(true)
+  await $.tool.call(call('run_tests', {}, orchestrator))
+
+  // The orchestrator's report on the quick fixes goes to the lead with the reviews, in the one message.
+  expect((await $.agent.report(report(orchestrator, 'atelier:orchestrator', 'The console.log is gone; the tests pass.'))).consumed).toBe('atelier hands this report to the design lead with the reviews')
+  await engine.tick()
+  expect(toLead().length).toBe(1)
+
+  const message = toLead()[0] ?? ''
+
+  expect(message.includes('## reviewers:spec (completed)\n\n- The spec does not say whether times counts the first call.')).toBe(true)
+  expect(message.includes('## reviewers:correctness (completed)\n\nNothing for the design lead.')).toBe(true)
+  expect(message.includes('## Quick fixes sent to the orchestrator\n\n### reviewers:spec\n\n- src/retry.ts:12 leaves a console.log behind.')).toBe(true)
+  expect(message.includes('## The orchestrator\'s report\n\nThe console.log is gone; the tests pass.')).toBe(true)
+  expect(String((await $.tool.call(call('status'))).result).includes('): done,')).toBe(true)
+  expect([...engine.files.entries()].some(([name, text]) => name.endsWith('/review.md') && text.includes('## Quick fixes sent to the orchestrator'))).toBe(true)
 })
 
 test('the orchestrator sets how many agents a team gets, within its bounds', async ($, on) => {

@@ -170,10 +170,11 @@ opinion. Once you agree to the spec, an orchestrator builds it in the
 background with teams that cannot talk to each other: implementers write the
 code and never the tests, testers write the tests from the same spec, at the
 same time, and never the code. The orchestrator runs the tests, tells each team what failed
-and repeats until they pass, then starts reviewers whose reports come back to
-the lead, and so to you. The code is in [`mods/atelier`](mods/atelier).
+and repeats until they pass, then starts reviewers, who sort what they find:
+the quick fixes go back to the orchestrator, which has them made, and what
+takes a decision comes back to the lead, and so to you. The code is in [`mods/atelier`](mods/atelier).
 
-<p align="center"><img src="mods/atelier/assets/atelier.svg" alt="Floor plan of atelier, in three rooms. In the design room you talk to the design lead, the main loop, which writes a spec ending in a contract cut into tasks and calls in critics on it before any run. The lead starts an orchestrator in the build room, which works in the background: it dispatches implementers, who write the code, and testers, who write the tests from the same contract, both at once and behind a glass partition: no messages between the teams, no writing the other's files, reading is open. Both end at the tests. A failure goes to the orchestrator, which judges whether the code or the test departs from the spec and wakes that team, the implementers, the testers or both, for up to max_rounds rounds; a pass goes on to the review room. Questions go up from the orchestrator to the lead and answers come down. The reviewers' reports go back to the lead, and so to you. A panel at the bottom shows the band above the prompt and the board." width="100%"></p>
+<p align="center"><img src="mods/atelier/assets/atelier.svg" alt="Floor plan of atelier, in three rooms. Above them, outside all three, is the workflow file, .atelier/atelier.yml: yours, not the design lead's, read by atelier and followed by every room. In the design room you talk to the design lead, the main loop, which writes a spec ending in a contract cut into tasks and calls in critics on it before any run. The lead starts an orchestrator in the build room, which works in the background: it dispatches implementers, who write the code, and testers, who write the tests from the same contract, both at once and behind a glass partition: no messages between the teams, no writing the other's files, reading is open. Both end at the tests. A failure goes to the orchestrator, which judges whether the code or the test departs from the spec and wakes that team, the implementers, the testers or both, for up to max_rounds rounds; a pass goes on to the review room. Questions go up from the orchestrator to the lead and answers come down. The reviewers sort what they find: the quick fixes go back to the orchestrator, which has the team at fault make them, and what takes a decision goes back to the lead, and so to you. A panel at the bottom shows the band above the prompt and the board." width="100%"></p>
 
 ### How it works
 
@@ -208,9 +209,23 @@ the lead, and so to you. The code is in [`mods/atelier`](mods/atelier).
    the whole time.
 6. **Review.** Once the tests pass the orchestrator starts the review teams:
    a full review runs each at its `max`, a light one, for a small change, at
-   its `min`. Their reports do not go to the orchestrator: the mod gathers
-   them into one message for the lead, which goes through them with you. A
-   fix is a new run on the tasks concerned.
+   its `min`. Each reviewer sorts what it finds under two headings, and the
+   mod reads its report by them:
+   - **Quick fixes** go back to the orchestrator: what is small and local and
+     that the spec or the project's conventions already settle, such as
+     formatting, a convention not followed, a leftover, an edge case the spec
+     states and the code missed. The orchestrator sends each to the team it
+     belongs to, with one round of feedback more per task than the build had,
+     and runs the tests again. Neither the lead nor you are asked.
+   - **For the design lead** is all that takes a decision: a spec that is
+     wrong or silent, the design, a change of behaviour, a trade-off, a matter
+     of taste. In doubt a finding goes here, and a report that is not sorted
+     goes here whole.
+
+   Once the orchestrator has ended, the mod gathers what is for the lead into
+   one message, with the quick fixes and the orchestrator's report on them
+   under it, and the lead goes through it with you. A fix that takes a
+   decision is a new run on the tasks concerned.
 
 The teams are kept apart by hooks, not by their prompts alone:
 
