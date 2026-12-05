@@ -162,7 +162,7 @@ const cardHtml = (task: Task, run: Run): string =>
   '<div class="title">' + esc(task.title) + '</div>' +
   '<div class="chips">' +
   Object.entries(task.sides).map(([team, side]) => '<span class="chip ' + side + '">' + esc(team) + ': ' + side + '</span>').join('') +
-  (task.rounds > 0 ? '<span class="chip">round ' + task.rounds + '/' + run.maxRounds + '</span>' : '') +
+  (task.rounds > 0 ? '<span class="chip">round ' + task.rounds + '/' + Math.max(run.maxRounds, task.rounds) + '</span>' : '') +
   '</div>' +
   (task.note === '' ? '' : '<div class="note">' + esc(task.note) + '</div>') +
   '</div>'

@@ -11,7 +11,7 @@ import type { Changes } from './diff'
 import type { Toolchain } from './detect'
 import { ownerOf, relativeTo } from './globs'
 import type { Zone } from './globs'
-import { leadBrief, leadReminder, orchestratorBrief, orchestratorPrompt, reviewerBrief, teamPrompt, testersOf, workerBrief } from './prompts'
+import { leadBrief, leadReminder, orchestratorBrief, orchestratorPrompt, reviewerBrief, sortReview, teamPrompt, testersOf, workerBrief } from './prompts'
 
 /** The engine interface, as every hook is handed it. */
 type Api = Parameters<Hook<'session.start'>>[0]
@@ -803,7 +803,7 @@ const statusText = (isEnabled: boolean, focus: Focus | null, run: Run | null, de
       task =>
         '  ' + task.id + ' ' + task.title + ': ' + columnOf(task) + ' (' +
         Object.entries(task.sides).map(([team, side]) => team + ' ' + side).join(', ') + ', ' + task.verdict +
-        (task.rounds > 0 ? ', round ' + task.rounds + '/' + run.maxRounds : '') + ')' + (task.note === '' ? '' : ' - ' + task.note),
+        (task.rounds > 0 ? ', round ' + task.rounds + '/' + Math.max(run.maxRounds, task.rounds) : '') + ')' + (task.note === '' ? '' : ' - ' + task.note),
     ),
   )
 
@@ -894,24 +894,69 @@ const runWorker = async ($: Api, run: Run, team: Team, label: string, tasks: rea
   return reportBlock(label, ids, report)
 }
 
-/** Hands the lead every review in one message, once the last is in. */
-const deliverReviews = async ($: Api): Promise<void> => {
-  const run = await read($, runAtom)
+/**
+ * The run as it stands. A hook that has waited on its agents reads the run
+ * as it was before the wait; an update reads it again, so this one writes
+ * back what it read.
+ */
+const runNow = async ($: Api): Promise<Run | null> => {
+  const seen: { run: Run | null } = { run: null }
+
+  await update($, runAtom, run => {
+    seen.run = run
+
+    return run
+  })
+
+  return seen.run
+}
+
+/** The quick fixes the reviewers of a run ask for, under each one's label. */
+const quickFixes = (run: Run): { label: string; quick: string }[] =>
+  run.reviews.map((review: Review) => ({ label: review.label, quick: sortReview(review.text).quick })).filter(part => part.quick !== '')
+
+/**
+ * Hands the lead the reviews in one message, once the last is in: what each
+ * reviewer sorted for it, then the quick fixes, which were the orchestrator's
+ * to have made. closing is the orchestrator's report on those, when it ended
+ * with the reviews in. Says whether the message went.
+ */
+const deliverReviews = async ($: Api, closing?: string): Promise<boolean> => {
+  const run = await runNow($)
 
   if (run === null || run.phase !== 'review' || run.workers.some(worker => worker.stage === 'review' && worker.status === 'running')) {
-    return
+    return false
   }
 
-  const body = run.reviews.map((review: Review) => '## ' + review.label + ' (' + review.status + ')\n\n' + review.text).join('\n\n')
-  const path = RUNS + '/' + run.id + '/review.md'
+  const fixes = quickFixes(run)
+  const body = [
+    ...run.reviews.map((review: Review) => {
+      const kept = sortReview(review.text).lead
 
-  const message = 'Run ' + run.id + ' is built and its tests pass. The reviewers\' reports follow (also in ' + path + '). Go through them with the person: what to fix, what to leave.\n\n' + tail(body, 40_000)
+      return '## ' + review.label + ' (' + review.status + ')\n\n' + (kept !== '' ? kept : review.text.trim() === '' ? '(no report)' : 'Nothing for the design lead.')
+    }),
+    ...(fixes.length === 0
+      ? []
+      : ['## Quick fixes ' + (closing === undefined ? 'nobody made' : 'sent to the orchestrator'), ...fixes.map(part => '### ' + part.label + '\n\n' + part.quick)]),
+    ...(closing === undefined ? [] : ['## The orchestrator\'s report\n\n' + (closing.trim() === '' ? '(it ended without one)' : closing.trim())]),
+  ].join('\n\n')
+  const path = RUNS + '/' + run.id + '/review.md'
+  const what =
+    fixes.length === 0
+      ? 'The reviewers\' reports follow'
+      : closing === undefined
+        ? 'The reviewers\' reports follow. The quick fixes they ask for did not reach the orchestrator, so none was made: they are listed under the reports'
+        : 'The reviewers sorted what they found: what takes a decision follows, then the quick fixes, which went to the orchestrator, and its report on them'
+
+  const message = 'Run ' + run.id + ' is built and its tests pass. ' + what + ' (also in ' + path + '). Go through them with the person: what to fix, what to leave.\n\n' + tail(body, 40_000)
   const given = await tell($, run.id, 'reviews', [['Message to the design lead', message]])
 
   await mutate($, (held, at) => logged({ ...held, phase: 'done' }, at, 'reviews delivered to the lead', given))
   await $.fs.write(path, '# Reviews of run ' + run.id + '\n\n' + body + '\n').catch(() => undefined)
   outbox.push(message)
   void refreshChanges($).catch(() => undefined)
+
+  return true
 }
 
 /** The build team an agent works for in the run under way, when it is one. */
@@ -976,7 +1021,7 @@ export const register: Register = on => {
     })
     await $.tool.register({
       name: 'start',
-      description: 'Starts an atelier run from a spec the person has agreed to: an orchestrator dispatches implementers and testers on the tasks, runs the tests, sends each team what failed and, once they pass, starts the reviewers. Returns as soon as the run has started; it goes on in the background.',
+      description: 'Starts an atelier run from a spec the person has agreed to: an orchestrator dispatches implementers and testers on the tasks, runs the tests, sends each team what failed and, once they pass, starts the reviewers and has their quick fixes made. Returns as soon as the run has started; it goes on in the background.',
       inputSchema: {
         type: 'object',
         properties: {
@@ -1100,7 +1145,7 @@ export const register: Register = on => {
     await $.tool.register({
       name: 'review',
       isDeferred: false,
-      description: 'Starts the reviewers once the tests pass. Their reports go to the design lead, not to you: end with your final report after this call.',
+      description: 'Starts the reviewers once the tests pass and returns once all have read, as long a call as a dispatch. What they find that takes a decision goes to the design lead, not to you; the quick fixes they ask for come back in the result, yours to have made.',
       inputSchema: {
         type: 'object',
         properties: {
@@ -1628,10 +1673,17 @@ export const register: Register = on => {
     }
 
     const named = [...new Set(items.flatMap(item => item.ids))]
-    const spent = named.filter(id => (run.tasks.find(task => task.id === id)?.rounds ?? 0) >= run.maxRounds)
+    // The review's quick fixes get one round more than the build had.
+    const isReviewed = run.phase === 'review'
+    const most = run.maxRounds + (isReviewed ? 1 : 0)
+    const spent = named.filter(id => (run.tasks.find(task => task.id === id)?.rounds ?? 0) >= most)
 
     if (spent.length > 0) {
-      return { deny: spent.join(', ') + ' used ' + plural(run.maxRounds, 'round') + ' of feedback, the most a task gets. Escalate, then mark the task blocked if the answer does not unblock it.' }
+      return {
+        deny:
+          spent.join(', ') + ' used ' + plural(most, 'round') + ' of feedback, the most a task gets. ' +
+          (isReviewed ? 'Leave what is left to fix there to the design lead: say so in your final report.' : 'Escalate, then mark the task blocked if the answer does not unblock it.'),
+      }
     }
 
     await mutate($, held => withTasks(held, named, task => ({ ...task, rounds: task.rounds + 1 })))
@@ -1855,9 +1907,13 @@ export const register: Register = on => {
 
     await mutate($, (held, at) => logged({ ...held, phase: plans.length === 0 ? 'done' : 'review' }, at, (isLight ? 'light' : 'full') + ' review started'))
 
-    // Started as the main conversation's own agents: their reports are the
-    // lead's, gathered into one message.
-    await Promise.all(
+    if (plans.length === 0) {
+      return { result: 'No review team runs at this depth. End now with your final report: it goes to the design lead.' }
+    }
+
+    // Started as the main conversation's own agents. Each sorts its report in
+    // two: the quick fixes are this call's to return, the rest is the lead's.
+    const reading = await Promise.all(
       plans.map(async plan => {
         const brief = reviewerBrief(run, spec, plan.angle, summary)
         const started = await startAgent({
@@ -1866,6 +1922,7 @@ export const register: Register = on => {
           prompt: brief,
         })
         const agentId = started.agentId
+        const waiting = agentId === undefined ? undefined : waitReport($, agentId)
         const given = agentId === undefined ? undefined : await tell($, run.id, plan.label, [['Instructions', teamPrompt(plan.team)], ['Message', brief]])
 
         await mutate($, (held, at) =>
@@ -1873,21 +1930,64 @@ export const register: Register = on => {
             ? logged({ ...held, reviews: [...held.reviews, { label: plan.label, status: 'failed', text: 'did not start: ' + started.deny }] }, at, plan.label + ' did not start')
             : logged({ ...held, workers: [...held.workers, { id: agentId, team: plan.team.name, stage: 'review', label: plan.label, taskIds: [], status: 'running', startedAt: at, endedAt: null, runs: 1 }] }, at, plan.label + ' started', given),
         )
+
+        return agentId === undefined || waiting === undefined ? null : { agentId, label: plan.label, waiting }
       }),
     )
-    // Reviewers that all failed to start leave nothing to wait for.
-    await deliverReviews($)
 
-    return {
-      result: plans.length === 0
-        ? 'No review team runs at this depth. End now with your final report: it goes to the design lead.'
-        : plural(plans.length, 'reviewer') + ' started; their reports go to the design lead. End now with your final report: what was built, the rounds it took, what is left open.',
+    await Promise.all(
+      reading.map(async reviewer => {
+        if (reviewer === null || (await held($, reviewer.waiting)).status !== 'timeout') {
+          return
+        }
+
+        // A reviewer that does not report in time holds nobody up: it is read as silent.
+        await mutate($, (current, at) =>
+          logged(
+            {
+              ...current,
+              workers: current.workers.map(worker => (worker.id === reviewer.agentId ? { ...worker, status: 'failed', endedAt: at } : worker)),
+              reviews: [...current.reviews, { label: reviewer.label, status: 'timeout', text: '' }],
+            },
+            at,
+            reviewer.label + ' did not report in ' + config.agentTimeoutMinutes + ' minutes',
+          ),
+        )
+      }),
+    )
+
+    const reviewed = await runNow($)
+
+    if (reviewed === null || reviewed.id !== run.id || reviewed.phase !== 'review') {
+      return { result: STOPPED }
     }
+
+    const fixes = quickFixes(reviewed)
+    const count = plural(plans.length, 'reviewer')
+
+    // With no quick fix to make, or nobody left to have them made, the reviews are the lead's at once.
+    if (fixes.length === 0 || !reviewed.workers.some(worker => worker.stage === 'orchestrator' && worker.status === 'running')) {
+      await deliverReviews($)
+
+      return { result: count + ' read the result and asked for no quick fix; their reports went to the design lead. End now with your final report: what was built, the rounds it took, what is left open.' }
+    }
+
+    const asked = [
+      count + ' read the result. What takes a decision is kept for the design lead; what follows are the quick fixes they ask for, yours to have made. Send each to the team it belongs to with mcp__atelier__feedback (the review gives each task one round more), run the tests again, then end with your final report: each quick fix as made or left, with why. It goes to the design lead with the reviews.',
+      ...fixes.map(part => '### ' + part.label + '\n\n' + tail(part.quick, 8000)),
+    ].join('\n\n')
+    const given = await tell($, run.id, 'quick-fixes', [['Quick fixes for the orchestrator', asked]])
+
+    await mutate($, (current, at) => logged(current, at, 'quick fixes of ' + fixes.map(part => part.label).join(', ') + ' handed to the orchestrator', given))
+
+    return { result: asked }
   })
 
   // A report of the run's agents never goes where the engine would send it:
-  // a build team's goes to the orchestrator's waiting call, a reviewer's is
-  // kept for the lead's one message. The orchestrator's own goes to the lead.
+  // a build team's goes to the orchestrator's waiting call, and so does a
+  // reviewer's, to be sorted: its quick fixes for the orchestrator, the rest
+  // kept for the lead's one message. The orchestrator's own goes to the lead,
+  // inside that message when it ends on the quick fixes of the review.
   on('agent.report', async ($, e, next) => {
     const run = await read($, runAtom)
     const worker = run?.workers.find(item => item.id === e.agentId)
@@ -1913,7 +2013,11 @@ export const register: Register = on => {
         {
           ...held,
           workers: held.workers.map(item => (item.id === e.agentId ? { ...item, status, endedAt: at } : item)),
-          reviews: worker.stage === 'review' ? [...held.reviews, { label: worker.label, status: e.status, text: e.text }] : held.reviews,
+          // A report that comes after its reviewer was given up on takes the place of the silence.
+          reviews:
+            worker.stage === 'review'
+              ? [...held.reviews.filter(review => !(review.label === worker.label && review.status === 'timeout')), { label: worker.label, status: e.status, text: e.text }]
+              : held.reviews,
           // An orchestrator that ends before the review leaves the run with nobody to drive it.
           phase: worker.stage === 'orchestrator' && held.phase === 'build' ? 'stopped' : held.phase,
         },
@@ -1927,13 +2031,8 @@ export const register: Register = on => {
     void refreshChanges($).catch(() => undefined)
 
     if (worker.stage === 'orchestrator') {
-      return next(e)
-    }
-
-    if (worker.stage === 'review') {
-      await deliverReviews($)
-
-      return { consumed: 'atelier hands the reviews to the design lead in one message' }
+      // Ended on the review's quick fixes: its report on them goes with the reviews.
+      return run.phase === 'review' && (await deliverReviews($, e.text)) ? { consumed: 'atelier hands this report to the design lead with the reviews' } : next(e)
     }
 
     const resolve = reportWaiters.get(e.agentId)
@@ -1941,6 +2040,15 @@ export const register: Register = on => {
     if (resolve !== undefined) {
       reportWaiters.delete(e.agentId)
       resolve({ status: e.status, text: e.text })
+    }
+
+    if (worker.stage === 'review') {
+      // No review call waits on it (the mod was reloaded meanwhile): the reviews go to the lead as they are.
+      if (resolve === undefined && worker.status === 'running') {
+        await deliverReviews($)
+      }
+
+      return { consumed: 'atelier hands the reviews to the design lead in one message' }
     }
 
     return { consumed: 'atelier hands this report to the orchestrator of the run' }

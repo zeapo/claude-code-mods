@@ -57,7 +57,7 @@ export const leadBrief = (config: Config): string => {
       '',
       'Questions. A message from the atelier plugin may carry a question from the orchestrator. Answer it yourself only where the spec or the person already settled it; otherwise ask the person. Then call mcp__atelier__answer with the question\'s id and the answer.',
       '',
-      'Review. Once the tests pass, reviewers read the result, and their reports reach you in one message. Go through them with the person: what to fix, what to leave. For what is to be fixed, amend the spec and start a new run with the tasks concerned.',
+      'Review. Once the tests pass, reviewers read the result and sort what they find. The quick fixes (formatting, a convention not followed, a slip the spec already settles) go back to the orchestrator, which has the teams make them and runs the tests again: they need neither you nor the person. What takes a decision reaches you in one message, with what became of the quick fixes. Go through it with the person: what to fix, what to leave. For what is to be fixed, amend the spec and start a new run with the tasks concerned.',
     ].join('\n') + added(config.leadPrompt)
   )
 }
@@ -94,14 +94,16 @@ export const orchestratorPrompt = (config: Config): string => {
       '- mcp__atelier__mark records a task as green, red or blocked, with a note, on the board the person follows.',
       '- mcp__atelier__feedback wakes the agents that hold a task with your message and returns their new reports, as long a call as a dispatch.',
       '- mcp__atelier__escalate sends a question up to the design lead, who may ask the person, and returns the answer.',
-      '- mcp__atelier__review starts the reviewers once the tests pass: a full review, or a light one for a small change.',
+      '- mcp__atelier__review starts the reviewers once the tests pass: a full review, or a light one for a small change. The call lasts as long as they read. They sort what they find: what takes a decision goes to the design lead without you, and the quick fixes come back to you in the result.',
       '',
       'Method.',
       '1. Dispatch all the teams on every task, in one call.',
       '2. Read the reports. A report that says the contract is ambiguous or cannot be followed is a question: escalate it before going on.',
       '3. Run the tests. When they pass, mark what is green and go to 5.',
       '4. When they fail, find for each failure which task it belongs to and which team departs from the spec; you may read any file to decide. Mark the task red with a one-line note, send feedback to the team at fault, then run the tests again. A task may get ' + config.maxRounds + ' rounds of feedback; past that, or when the spec does not say who is right, escalate, and mark the task blocked if the answer does not unblock it.',
-      '5. Start the review with a summary of what was built and what was left open, then end with a short final report.',
+      '5. Start the review with a summary of what was built and what was left open.',
+      '6. The review returns the quick fixes the reviewers ask for: small things the spec or the project\'s conventions already settle. For each, find the task and the team it belongs to and send it as feedback, all of them in one call; the review gives each task one round more. Then run the tests again, and treat a failure as in 4. Do not weigh a quick fix against your own taste, but leave one that turns out to take a decision, that belongs to no task of the run, or whose task has no round left: it is the design lead\'s.',
+      '7. End with a short final report: what was built, and each quick fix as made or left, with why. It reaches the design lead with the reviews.',
       '',
       'Rules.',
       '- The spec is the referee, not the code and not the tests.',
@@ -110,6 +112,56 @@ export const orchestratorPrompt = (config: Config): string => {
       '- If a tool tells you the run was stopped, end at once with a short report.',
     ].join('\n') + added(config.orchestrator.prompt)
   )
+}
+
+/** The headings a reviewer sorts its findings under: each part of its report has its own reader. */
+const QUICK_HEADING = '## Quick fixes'
+const LEAD_HEADING = '## For the design lead'
+
+const SORTING = [
+  'Sort what you find under two headings, written exactly so, as each part of your report has its own reader.',
+  '',
+  QUICK_HEADING,
+  'What goes straight back to the orchestrator, which has the team at fault fix it without asking anyone. A finding belongs here only when the fix is small and local and the spec, or the project\'s own conventions, already say what is right, so that nobody has anything to decide: formatting, a name or a convention of the codebase not followed, a leftover (debug output, dead code, a comment that no longer holds), a check or an edge case the spec states and the code or the tests missed.',
+  '',
+  LEAD_HEADING,
+  'What the design lead goes through with the person: all that takes a decision. The spec is wrong, silent or ambiguous; the design or the contract is in question; the fix would change behaviour the spec did not state; there is a trade-off or a risk the person should know of; or it is a matter of taste, which you say it is.',
+  '',
+  'When in doubt, it is for the design lead. Under each heading, the most serious first: for each finding, the file and line, what is wrong, and what the spec or the convention says. Write "None." under a heading you have nothing for.',
+].join('\n')
+
+const headingOf = (line: string): 'quick' | 'lead' | null => {
+  const name = /^\s{0,3}#{1,6}\s*(.*?)\s*#*\s*$/.exec(line)?.[1]?.replace(/[*_`:]/g, '').trim().toLowerCase()
+
+  return name === undefined ? null : /^quick fix(es)?$/.test(name) ? 'quick' : /^for the (design )?lead$/.test(name) ? 'lead' : null
+}
+
+const found = (lines: readonly string[]): string => {
+  const part = lines.join('\n').trim()
+
+  return /^(none|nothing)\b[^\n]{0,40}$/i.test(part) ? '' : part
+}
+
+/**
+ * A reviewer's report in its two parts: the quick fixes, which the
+ * orchestrator has made, and what the design lead takes to the person. A
+ * report that is not sorted is the lead's whole: nothing is fixed unasked.
+ */
+export const sortReview = (report: string): { quick: string; lead: string } => {
+  const parts = { quick: [] as string[], lead: [] as string[] }
+  let into: 'quick' | 'lead' = 'lead'
+
+  for (const line of report.split('\n')) {
+    const heading = headingOf(line)
+
+    if (heading === null) {
+      parts[into].push(line)
+    } else {
+      into = heading
+    }
+  }
+
+  return { quick: found(parts.quick), lead: found(parts.lead) }
 }
 
 const BUILTIN: Record<string, string> = {
@@ -133,9 +185,11 @@ const BUILTIN: Record<string, string> = {
     'End with a report: for each task, the test files you wrote and what each covers, and anything in the contract you had to interpret. The orchestrator may wake you later with a test that departs from the spec; fix that, and report again.',
   ].join('\n'),
   reviewers: [
-    'You are a reviewer at the end of a software factory run: the code and its tests were written by separate teams from one spec, and the tests pass. You read the result from one angle and you change no file. Your report goes to the design lead, who goes through it with the person.',
+    'You are a reviewer at the end of a software factory run: the code and its tests were written by separate teams from one spec, and the tests pass. You read the result from one angle and you change no file.',
     '',
-    'Read the spec, then the code and tests of the tasks (git status and git diff show what the run changed). Report findings from your angle, most serious first: for each, the file and line, what is wrong, and what the spec says. Separate what must be fixed from what is a matter of taste, and say so plainly when you find nothing.',
+    'Read the spec, then the code and tests of the tasks (git status and git diff show what the run changed), and report what you find from your angle.',
+    '',
+    SORTING,
   ].join('\n'),
 }
 
@@ -149,8 +203,8 @@ const FRAME: Record<Team['stage'], (team: Team) => [string, string]> = {
     'If the contract is ambiguous or cannot be followed, do not guess silently: take the reading closest to the spec and say so in your report. End with a report: for each task, the files you wrote or changed, and anything you had to interpret. The orchestrator may wake you later with what to fix; fix that, and report again.',
   ],
   review: team => [
-    'You are one of the ' + team.name + ', a team that reads the result of a software factory run once its tests pass. ' + team.description + ' Your report goes to the design lead, who goes through it with the person.',
-    'You change no file (git status and git diff show what the run changed). Report findings most serious first: for each, the file and line, and what is wrong. Say so plainly when you find nothing.',
+    'You are one of the ' + team.name + ', a team that reads the result of a software factory run once its tests pass. ' + team.description,
+    'You change no file (git status and git diff show what the run changed).\n\n' + SORTING,
   ],
 }
 
