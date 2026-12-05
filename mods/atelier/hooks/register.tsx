@@ -3,9 +3,11 @@ import type { Hook, Register } from 'claude-code'
 
 import type { Focus, Review, Run, Side, Task, Verdict, Worker } from '../types'
 import { STEPS, ago, columnOf, renderBoard, stepOf } from './board'
-import { DEFAULT_CONFIG, agentName, parseConfig, teamsAt, template } from './config'
+import { GLOBAL_TEMPLATE, portable, DEFAULT_CONFIG, agentName, parseConfig, teamsAt, template } from './config'
 import type { Angle, Config, Team } from './config'
 import { detect, isRead, isSkipped } from './detect'
+import { parseDiff } from './diff'
+import type { Changes } from './diff'
 import type { Toolchain } from './detect'
 import { ownerOf, relativeTo } from './globs'
 import type { Zone } from './globs'
@@ -38,6 +40,8 @@ const designAtom = atom({ plugin: 'atelier', key: 'design' } as const, [] as Wor
 // the module: a reload of the mod mid-run loses them, and the call then
 // answers at its timeout.
 const reportWaiters = new Map<string, (report: Report) => void>()
+// The report each agent at work owes, for a second call that waits on the same agent.
+const awaited = new Map<string, Promise<Report>>()
 const answerWaiters = new Map<string, (answer: string) => void>()
 const spawnQueue: { ask: SpawnAsk; settle: (started: Started) => void }[] = []
 const registered = new Map<string, () => Promise<void>>()
@@ -49,9 +53,19 @@ const wakeQueue: { agentId: string; text: string; settle: (isDelivered: boolean)
 let config: Config = DEFAULT_CONFIG
 let configProblems: string[] = []
 let hasConfigFile = false
+// The config of the person's own that is laid over what was read off the
+// project, when the project has no file: its name and where it is.
+let globalInUse: { name: string; path: string } | null = null
 // What the last scan of the project found: its config where it has no file.
 let detected: Toolchain[] = []
 let writes: Promise<void> = Promise.resolve()
+// What the run of changesOf changed since it started, as last read.
+let changes: Changes | null = null
+let changesOf = ''
+let isDiffing = false
+// What agents were given, by run and file name: the files themselves are the run's.
+const told = new Map<string, string>()
+let toldCount = 0
 let isIgnoreWritten = false
 
 const text = (value: unknown): string => (typeof value === 'string' ? value.trim() : '')
@@ -61,6 +75,39 @@ const texts = (value: unknown): string[] =>
 
 const tail = (value: string, limit: number): string =>
   value.length <= limit ? value : '[' + (value.length - limit) + ' characters cut]\n' + value.slice(-limit)
+
+/** One line of at most limit characters. */
+const clip = (value: string, limit: number): string => {
+  const line = value.replace(/\s+/g, ' ').trim()
+
+  return line.length <= limit ? line : line.slice(0, limit - 1) + '…'
+}
+
+/**
+ * What the transcript's row shows of an atelier tool call: a short value as
+ * it is, a long one by its start, the tasks by id and title. A start's
+ * contracts run to pages, and they are in the spec.
+ */
+const briefInput = (input: unknown): Record<string, unknown> =>
+  Object.fromEntries(
+    Object.entries(typeof input === 'object' && input !== null ? input : {}).map(([key, value]) => {
+      const items = Array.isArray(value) ? value.map(item => (typeof item === 'object' && item !== null ? (item as Record<string, unknown>) : null)) : []
+
+      if (typeof value === 'string') {
+        return [key, clip(value, 100)]
+      }
+
+      if (key === 'tasks' && items.length > 0) {
+        return [key, clip(items.map((task, index) => (text(task?.id) || 'T' + (index + 1)) + ' ' + text(task?.title)).join('; '), 240)]
+      }
+
+      if (key === 'items' && items.length > 0) {
+        return [key, clip(items.map(item => text(item?.team) + ' on ' + texts(item?.task_ids).join(', ') + ': ' + clip(text(item?.message), 80)).join('; '), 240)]
+      }
+
+      return [key, value]
+    }),
+  )
 
 const plural = (count: number, word: string): string => count + ' ' + word + (count === 1 ? '' : 's')
 
@@ -129,6 +176,50 @@ const placeOf = (toolchain: Toolchain): string => toolchain.label + (toolchain.r
  * The config in force: the project's file, or else what a scan of the project
  * gives (isScanning), so a project runs without one being written.
  */
+// A global config's name is a file's name: no path in it.
+const GLOBAL_NAME = /^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/
+
+/** The folder of the person's own configs, outside any project; null where no home is known. */
+const globalDir = async ($: Api): Promise<string | null> => {
+  const set = await $.env.get('CLAUDE_CONFIG_DIR').catch(() => undefined)
+  const home = await $.env.get('HOME').catch(() => undefined)
+  const root = set !== undefined && set !== '' ? set : home !== undefined && home !== '' ? home + '/.claude' : null
+
+  return root === null ? null : root.replace(/\/+$/, '') + '/atelier'
+}
+
+/**
+ * What names this repository, whichever worktree the session is in: git's
+ * common folder. Outside git, the session's own folder.
+ */
+const repoKey = async ($: Api): Promise<string> => {
+  try {
+    const found = await $.process.run(['git', 'rev-parse', '--path-format=absolute', '--git-common-dir'], { timeoutMs: 10_000 })
+
+    if (found.exitCode === 0 && found.stdout.trim().startsWith('/')) {
+      return found.stdout.trim()
+    }
+  } catch {
+    // No git here.
+  }
+
+  return $.session.cwd()
+}
+
+/** The global config chosen for this repository with /atelier use; default when none was. */
+const chosenGlobal = async ($: Api): Promise<string> => {
+  const name = await $.store.get('use:' + (await repoKey($))).catch(() => undefined)
+
+  return typeof name === 'string' && GLOBAL_NAME.test(name) ? name : 'default'
+}
+
+/** The names of the global configs there are, sorted. */
+const globalNames = async ($: Api, dir: string): Promise<string[]> =>
+  (await $.fs.list(dir).catch(() => []))
+    .filter(entry => entry.kind === 'file' && entry.name.endsWith('.yml') && GLOBAL_NAME.test(entry.name.slice(0, -4)))
+    .map(entry => entry.name.slice(0, -4))
+    .sort()
+
 const loadConfig = async ($: Api, isScanning = true): Promise<void> => {
   let source: string | null = null
 
@@ -139,6 +230,7 @@ const loadConfig = async ($: Api, isScanning = true): Promise<void> => {
   }
 
   hasConfigFile = source !== null
+  globalInUse = null
 
   if (source === null && !isScanning) {
     config = DEFAULT_CONFIG
@@ -147,14 +239,46 @@ const loadConfig = async ($: Api, isScanning = true): Promise<void> => {
     return
   }
 
-  if (source === null) {
-    detected = await scanProject($).catch(() => [])
-    source = template(detected)
+  if (source !== null) {
+    // The project's own file is the whole of its config.
+    const parsed = parseConfig(source)
+
+    config = parsed.config
+    configProblems = parsed.problems
+
+    return
   }
 
-  const parsed = parseConfig(source)
-  config = parsed.config
-  configProblems = parsed.problems
+  detected = await scanProject($).catch(() => [])
+
+  const told = parseConfig(template(detected))
+  const dir = await globalDir($)
+
+  config = told.config
+  configProblems = told.problems
+
+  if (dir === null) {
+    return
+  }
+
+  // The person's own config, laid over what the project told.
+  const name = await chosenGlobal($)
+  const path = dir + '/' + name + '.yml'
+  const own = await $.fs.read(path).catch(() => null)
+
+  if (own === null) {
+    if (name !== 'default') {
+      configProblems = [...configProblems, 'the global config "' + name + '" chosen for this repository is not at ' + path + ' (/atelier use lists those there are)']
+    }
+
+    return
+  }
+
+  const laid = parseConfig(own, told.config)
+
+  config = laid.config
+  configProblems = [...configProblems, ...laid.problems.map(problem => name + '.yml: ' + problem)]
+  globalInUse = { name, path }
 }
 
 const settingsOf = (team: { model: string; effort: string; permissionMode: string }) => ({
@@ -297,8 +421,23 @@ const publish = ($: Api): Promise<void> => {
       }
 
       const run = await read($, runAtom)
+      const messages: Record<string, string> = {}
+
+      for (const entry of run?.log.slice(-80) ?? []) {
+        if (run !== null && entry.detail !== undefined) {
+          const key = run.id + '/' + entry.detail
+          // After a reload of the mod the files still hold what was said.
+          const body = told.get(key) ?? (await $.fs.read(RUNS + '/' + run.id + '/messages/' + entry.detail).catch(() => ''))
+
+          told.set(key, body)
+          messages[entry.detail] = body
+        }
+      }
+
       const html = renderBoard({
         run,
+        changes: run !== null && changesOf === run.id ? changes : null,
+        messages,
         design: await read($, designAtom),
         focus: await read($, focusAtom),
         isEnabled: await read($, enabledAtom),
@@ -318,10 +457,100 @@ const publish = ($: Api): Promise<void> => {
   return writes
 }
 
-const logged = (run: Run, at: number, line: string): Run => ({
+const logged = (run: Run, at: number, line: string, detail?: string): Run => ({
   ...run,
-  log: [...run.log, { at, text: line }].slice(-200),
+  log: [...run.log, { at, text: line, ...(detail === undefined ? {} : { detail }) }].slice(-200),
 })
+
+/**
+ * Keeps what an agent was given, or what it reported, for the board to show
+ * under the log's entry: a file of the run, whose name the entry carries. The session's
+ * state holds that name alone.
+ */
+const tell = async ($: Api, runId: string, label: string, parts: readonly (readonly [string, string])[]): Promise<string> => {
+  toldCount += 1
+
+  const slug = label.toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-+|-+$/g, '').slice(0, 40)
+  const name = Math.round(await $.clock.now()).toString(36) + '-' + toldCount + '-' + slug + '.md'
+  const body = parts.map(([title, part]) => '# ' + title + '\n\n' + part.trim() + '\n').join('\n')
+
+  told.set(runId + '/' + name, body)
+  await $.fs.write(RUNS + '/' + runId + '/messages/' + name, body).catch(() => undefined)
+
+  return name
+}
+
+// Run through sh -c with an index of its own ($1), so the project's index and
+// its working tree are left as they are. It writes the working tree as a tree
+// object (the tracked files, and the untracked ones git does not ignore, those
+// over 1 MB left out), prints the tree's name and, given a tree to compare
+// with ($2), writes the diff from that one to $3, in the one form the board
+// reads whatever the person's git config asks of a diff.
+const SNAPSHOT = [
+  'git rev-parse --is-inside-work-tree >/dev/null 2>&1 || exit 3',
+  'mkdir -p "$(dirname "$1")"',
+  'export GIT_INDEX_FILE="$1"',
+  '[ -f "$1" ] || git read-tree HEAD 2>/dev/null || git read-tree --empty',
+  'git add -u >/dev/null 2>&1',
+  'git ls-files -o --exclude-standard -z | xargs -0 sh -c \'for f; do [ -f "$f" ] && [ "$(wc -c <"$f")" -le 1048576 ] && printf "%s\\0" "$f"; done\' sh | xargs -0 git add -- >/dev/null 2>&1',
+  'tree=$(git write-tree) || exit 4',
+  'if [ -n "$2" ]; then git -c core.quotePath=false diff --no-color --no-ext-diff --no-textconv --src-prefix=a/ --dst-prefix=b/ --relative -M "$2" "$tree" -- . ":(exclude).atelier/runs" | head -c 800000 > "$3"; fi',
+  'printf "%s" "$tree"',
+].join('\n')
+
+/** The working tree as a git tree, compared with base when there is one; null outside a repository. */
+const snapshot = async ($: Api, runId: string, base: string): Promise<string | null> => {
+  try {
+    const folder = RUNS + '/' + runId
+    const done = await $.process.run(['sh', '-c', SNAPSHOT, 'sh', (await $.session.cwd()) + '/' + folder + '/git-index', base, folder + '/changes.diff'], { timeoutMs: 60_000 })
+    const tree = done.stdout.trim()
+
+    return done.exitCode === 0 && /^[0-9a-f]{40,64}$/.test(tree) ? tree : null
+  } catch {
+    return null
+  }
+}
+
+/**
+ * Reads again what the run changed in the working tree since it started,
+ * and writes the board with it. One reading at a time.
+ */
+const refreshChanges = async ($: Api, isWatching = false): Promise<void> => {
+  const run = await read($, runAtom)
+  const base = run?.base ?? null
+
+  if (run === null || base === null || isDiffing || (isWatching && run.phase !== 'build' && run.phase !== 'review')) {
+    return
+  }
+
+  isDiffing = true
+
+  try {
+    if ((await snapshot($, run.id, base)) === null) {
+      return
+    }
+
+    const source = await $.fs.read(RUNS + '/' + run.id + '/changes.diff').catch(() => '')
+    const zones = zonesOf(run)
+
+    changes = {
+      at: await $.clock.now(),
+      isCut: source.length >= 780_000,
+      files: parseDiff(source)
+        .slice(0, 300)
+        .map(file => ({
+          ...file,
+          owner: ownerOf(file.path, zones),
+          taskIds: run.tasks.filter(task => Object.values(task.paths).some(paths => paths.includes(file.path))).map(task => task.id),
+        })),
+    }
+    changesOf = run.id
+  } finally {
+    isDiffing = false
+  }
+
+  await publish($)
+}
 
 /** Changes the run, if there is one, and writes the board again. */
 const mutate = async ($: Api, change: (run: Run, at: number) => Run): Promise<void> => {
@@ -343,7 +572,7 @@ const withSide = (run: Run, team: string, ids: readonly string[], side: Side): R
 const waitReport = ($: Api, agentId: string): Promise<Report> => {
   const stop = new AbortController()
 
-  return new Promise<Report>(resolve => {
+  const waiting = new Promise<Report>(resolve => {
     reportWaiters.set(agentId, report => {
       stop.abort()
       resolve(report)
@@ -357,6 +586,43 @@ const waitReport = ($: Api, agentId: string): Promise<Report> => {
       () => undefined,
     )
   })
+
+  awaited.set(agentId, waiting)
+  void waiting.then(() => {
+    if (awaited.get(agentId) === waiting) {
+      awaited.delete(agentId)
+    }
+  })
+
+  return waiting
+}
+
+/**
+ * Waits on a promise of the module's own from inside a tool's hook. A hook
+ * has ten seconds of its own time, which a wait on such a promise spends and
+ * a process the hook runs does not: so the wait is spent beside a child that
+ * sleeps, a short one again and again, as nothing ends one early.
+ */
+const held = async <T,>($: Api, waiting: Promise<T>): Promise<T> => {
+  let isSettled = false
+  const settled = waiting.then(value => {
+    isSettled = true
+
+    return value
+  })
+
+  while (!isSettled) {
+    const from = await $.clock.now()
+
+    await Promise.race([settled, $.process.run(['sleep', '20'], { timeoutMs: 60_000 }).catch(() => undefined)])
+
+    if (!isSettled && (await $.clock.now()) - from < 5_000) {
+      // No sleep to run here: the plain wait, which the engine cuts at ten seconds.
+      break
+    }
+  }
+
+  return settled
 }
 
 const sideAfter = (report: Report): Side => (report.status === 'completed' ? 'reported' : 'failed')
@@ -484,18 +750,36 @@ const shareOut = (tasks: readonly Task[], count: number): Task[][] => {
   return groups
 }
 
+const IS_ON = 'atelier is on: the main loop is the design lead.'
+
+const problemLines = (): string[] => configProblems.map(problem => '  problem: ' + problem)
+
+/** The config in force, with what could not be read of it under it. */
+const configLines = (withHint: boolean): string[] => [
+  'Config: ' +
+    (hasConfigFile
+      ? CONFIG_PATH
+      : (detected.length === 0 ? 'defaults: no toolchain was recognised here' : 'read off this project: ' + detected.map(placeOf).join('; ')) +
+        (globalInUse === null ? '' : ', with your global config "' + globalInUse.name + '" laid over it (' + globalInUse.path + ')') +
+        (!withHint ? '' : detected.length === 0 ? ' (/atelier init writes ' + CONFIG_PATH + ' to fill in)' : ' (/atelier init writes it to ' + CONFIG_PATH + ')')),
+  ...problemLines(),
+]
+
+const testsLine = (): string =>
+  'Tests: ' + (suite().length === 0 ? 'no command known (test.command in ' + CONFIG_PATH + ')' : suite().map(job => job.command).join(' ; '))
+
+/**
+ * What a command that read the config again answers with: the config in
+ * force and the tests, and no more. /atelier status has the rest.
+ */
+const configBrief = (): string => [...configLines(false), testsLine()].join('\n')
+
 const statusText = (isEnabled: boolean, focus: Focus | null, run: Run | null, design: readonly Worker[], now: number): string => {
   const lines = [
-    'atelier is ' + (isEnabled ? 'on: the main loop is the design lead.' : 'off. /atelier on turns it on for this session.'),
+    isEnabled ? IS_ON : 'atelier is off. /atelier on turns it on for this session.',
     'Subject: ' + (focus === null ? 'none set' : subjectOf(focus)),
-    'Config: ' +
-      (hasConfigFile
-        ? CONFIG_PATH
-        : detected.length === 0
-          ? 'defaults: no toolchain was recognised here (/atelier init writes ' + CONFIG_PATH + ' to fill in)'
-          : 'read off this project: ' + detected.map(placeOf).join('; ') + ' (/atelier init writes it to ' + CONFIG_PATH + ')') +
-      (configProblems.length === 0 ? '' : '\n' + configProblems.map(problem => '  problem: ' + problem).join('\n')),
-    'Tests: ' + (suite().length === 0 ? 'no command known (test.command in ' + CONFIG_PATH + ')' : suite().map(job => job.command).join(' ; ')),
+    ...configLines(true),
+    testsLine(),
     'Teams: ' +
       config.teams
         .map(team => team.name + ' (' + team.stage + ', ' + (team.max === 0 ? 'off' : team.min + '-' + team.max) + (team.model === '' ? '' : ', ' + team.model) + ', ' + team.effort + ')')
@@ -541,12 +825,14 @@ const statusText = (isEnabled: boolean, focus: Focus | null, run: Run | null, de
 }
 
 const USAGE = [
-  'Usage: /atelier on | off | status | board | focus [#ref] [title] | init | reload | stop',
+  'Usage: /atelier on | off | status | board | focus [#ref] [title] | init | use [name] | save [name] | reload | stop',
   '  on      the main loop becomes the design lead for this session',
   '  board   opens the run\'s board in the browser',
   '  focus   sets what the band shows as the subject; alone, clears it',
   '  init    writes ' + CONFIG_PATH + ' from the toolchains found in the project; init force writes it again',
-  '  reload  reads ' + CONFIG_PATH + ' again',
+  '  use     lists your global configs; use <name> makes one the config of this repository, in every worktree that has no file of its own',
+  '  save    save <name> keeps this project\'s config as a global one and uses it for this repository; with no project file, writes a starter',
+  '  reload  reads the config again',
   '  stop    stops the run: the orchestrator is told at its next tool call',
 ].join('\n')
 
@@ -587,6 +873,7 @@ const runWorker = async ($: Api, run: Run, team: Team, label: string, tasks: rea
   }
 
   const waiting = waitReport($, agentId)
+  const given = await tell($, run.id, label, [['Instructions', teamPrompt(team)], ['Message', prompt]])
 
   await mutate($, (held, at) =>
     logged(
@@ -596,12 +883,13 @@ const runWorker = async ($: Api, run: Run, team: Team, label: string, tasks: rea
       },
       at,
       label + ' started on ' + ids.join(', '),
+      given,
     ),
   )
 
-  const report = await waiting
+  const report = await held($, waiting)
 
-  await mutate($, held => withSide(held, team.name, ids, sideAfter(report)))
+  await mutate($, current => withSide(current, team.name, ids, sideAfter(report)))
 
   return reportBlock(label, ids, report)
 }
@@ -617,9 +905,13 @@ const deliverReviews = async ($: Api): Promise<void> => {
   const body = run.reviews.map((review: Review) => '## ' + review.label + ' (' + review.status + ')\n\n' + review.text).join('\n\n')
   const path = RUNS + '/' + run.id + '/review.md'
 
-  await mutate($, (held, at) => logged({ ...held, phase: 'done' }, at, 'reviews delivered to the lead'))
+  const message = 'Run ' + run.id + ' is built and its tests pass. The reviewers\' reports follow (also in ' + path + '). Go through them with the person: what to fix, what to leave.\n\n' + tail(body, 40_000)
+  const given = await tell($, run.id, 'reviews', [['Message to the design lead', message]])
+
+  await mutate($, (held, at) => logged({ ...held, phase: 'done' }, at, 'reviews delivered to the lead', given))
   await $.fs.write(path, '# Reviews of run ' + run.id + '\n\n' + body + '\n').catch(() => undefined)
-  outbox.push('Run ' + run.id + ' is built and its tests pass. The reviewers\' reports follow (also in ' + path + '). Go through them with the person: what to fix, what to leave.\n\n' + tail(body, 40_000))
+  outbox.push(message)
+  void refreshChanges($).catch(() => undefined)
 }
 
 /** The build team an agent works for in the run under way, when it is one. */
@@ -653,7 +945,7 @@ export const register: Register = on => {
     await $.command.register({
       name: 'atelier',
       description: 'Turn the software factory on or off, open its board, set the subject, stop a run',
-      argumentHint: '[on|off|status|board|focus|init|reload|stop]',
+      argumentHint: '[on|off|status|board|focus|init|use|save|reload|stop]',
     })
     // A session with atelier off does not go through the project's files.
     await loadConfig($, await read($, enabledAtom))
@@ -661,6 +953,10 @@ export const register: Register = on => {
     // The one place agents are started and the lead is written to: see drain.
     $.clock.every(250, () => {
       void drain($)
+    })
+    // While a run builds, the board follows what it changes.
+    $.clock.every(10_000, () => {
+      void refreshChanges($, true).catch(() => undefined)
     })
 
     // The design lead's tools: behind ToolSearch, so a session with atelier
@@ -849,7 +1145,7 @@ export const register: Register = on => {
       void publish($)
 
       return {
-        text: await status(),
+        text: IS_ON + '\n' + configBrief(),
         // The brief is the lead's from this message on.
         context: [leadBrief(config)],
       }
@@ -867,6 +1163,7 @@ export const register: Register = on => {
     }
 
     if (verb === 'board') {
+      await refreshChanges($).catch(() => undefined)
       await publish($)
       const path = (await $.session.cwd()) + '/' + BOARD_PATH
 
@@ -910,11 +1207,106 @@ export const register: Register = on => {
       return {
         text: isWritten
           ? [
-              'Wrote ' + CONFIG_PATH + ', and ' + DIR + '/.gitignore, which keeps runs/ out of git.',
-              seen + (found.length === 0 ? ': every key is at its default, and test.command is yours to set.' : '.'),
-              await status(),
+              'Wrote ' + CONFIG_PATH + '. ' + seen + (found.length === 0 ? ': every key is at its default, and test.command is yours to set.' : '.'),
+              ...problemLines(),
+              ...(suite().length === 0 ? [] : [testsLine()]),
             ].join('\n')
           : CONFIG_PATH + ' is already there; it was left as it is. ' + seen + '. /atelier init force writes the file again from that.',
+      }
+    }
+
+    if (verb === 'use' || verb === 'save') {
+      const dir = await globalDir($)
+
+      if (dir === null) {
+        return { text: 'No home folder is known here, so there is nowhere to keep a global config.' }
+      }
+
+      const names = await globalNames($, dir)
+      const key = 'use:' + (await repoKey($))
+      const name = rest[0] === undefined || rest[0] === 'force' ? '' : rest[0]
+      const listing = names.length === 0 ? 'There is no global config yet in ' + dir + '.' : 'Global configs in ' + dir + ': ' + names.join(', ') + '.'
+
+      if (name !== '' && !GLOBAL_NAME.test(name)) {
+        return { text: 'A global config\'s name is letters, digits, ".", "-" and "_": it is the name of a file in ' + dir + ', without .yml.' }
+      }
+
+      if (verb === 'use' && name === '') {
+        const chosen = await chosenGlobal($)
+
+        return {
+          text: [
+            listing,
+            'This repository uses: ' + chosen + (names.includes(chosen) ? '' : chosen === 'default' ? ' (there is no default.yml: nothing is laid over what the project tells)' : ' (not there)') + '.',
+            hasConfigFile ? 'This folder has its own ' + CONFIG_PATH + ', which is the whole of its config: no global one is laid over it.' : '',
+            names.length === 0 ? '/atelier save <name> writes one, and this repository then uses it, worktrees included.' : '',
+          ]
+            .filter(line => line !== '')
+            .join('\n'),
+        }
+      }
+
+      if (verb === 'use') {
+        if (name !== 'default' && !names.includes(name)) {
+          return { text: 'There is no ' + dir + '/' + name + '.yml. ' + listing + ' /atelier save ' + name + ' writes it.' }
+        }
+
+        if (name === 'default') {
+          await $.store.delete(key)
+        } else {
+          await $.store.set(key, name)
+        }
+
+        await loadConfig($)
+        await registerAgents($)
+
+        return {
+          text:
+            (hasConfigFile
+              ? 'This repository now uses "' + name + '", in each worktree that has no ' + CONFIG_PATH + '. This folder has one, which stays the whole of its config.'
+              : 'This repository now uses "' + name + '", in every worktree of it.') +
+            '\n' +
+            configBrief(),
+        }
+      }
+
+      // save: what the project's file sets of the person's own, never its
+      // paths or its tests, which would follow the file into every other
+      // project; a starter where there is no file, or nothing of the kind in it.
+      const target = name === '' ? 'default' : name
+      const path = dir + '/' + target + '.yml'
+      const own = await $.fs.read(CONFIG_PATH).catch(() => null)
+      const kept = own === null ? null : portable(parseConfig(own).config)
+      const source = kept ?? GLOBAL_TEMPLATE
+      const isForced = rest.includes('force')
+      const isWritten = isForced ? true : (await $.fs.write(path, source, { ifVersion: 0 })).isSet
+
+      if (!isWritten) {
+        return { text: path + ' is already there; it was left as it is. /atelier save ' + target + ' force writes over it.' }
+      }
+
+      if (isForced) {
+        await $.fs.write(path, source)
+      }
+
+      if (target !== 'default') {
+        await $.store.set(key, target)
+      }
+
+      await loadConfig($)
+      await registerAgents($)
+
+      return {
+        text: [
+          kept === null
+            ? 'Wrote ' + path + ', a starter with every key commented out' +
+              (own === null ? '' : ', since ' + CONFIG_PATH + ' sets no model, effort or agent count apart from the defaults') +
+              ': set there what is yours.'
+            : 'Saved to ' + path + ' the models, efforts and agent counts ' + CONFIG_PATH + ' sets apart from the defaults. Its paths, tests and prompts are not in it: they are read off each project.',
+          target === 'default'
+            ? 'default applies to every project that has no ' + CONFIG_PATH + ' and no config chosen with /atelier use.'
+            : 'This repository now uses it, in each worktree that has no ' + CONFIG_PATH + '.',
+        ].join('\n'),
       }
     }
 
@@ -922,7 +1314,7 @@ export const register: Register = on => {
       await loadConfig($)
       await registerAgents($)
 
-      return { text: await status() }
+      return { text: configBrief() }
     }
 
     if (verb === 'stop') {
@@ -1065,14 +1457,22 @@ export const register: Register = on => {
       log: [{ at, text: 'run started with ' + plural(parsed.tasks.length, 'task') }],
       tests: null,
       reviews: [],
+      base: null,
     }
+
+    // What the working tree holds now: the board shows what the run changes from here.
+    await $.fs.write(DIR + '/.gitignore', 'runs/\n', { ifVersion: 0 }).catch(() => undefined)
+    run.base = await snapshot($, run.id, '')
+    changes = null
+    changesOf = ''
 
     await update($, runAtom, () => run)
     await update($, designAtom, () => [])
+    const brief = orchestratorBrief(run, spec, config)
     const started = await startAgent({
       type: 'atelier:orchestrator',
       description: 'atelier orchestrator (' + run.id + ')',
-      prompt: orchestratorBrief(run, spec, config),
+      prompt: brief,
     })
     const agentId = started.agentId
 
@@ -1082,10 +1482,19 @@ export const register: Register = on => {
       return { deny: 'The orchestrator did not start: ' + started.deny }
     }
 
-    await mutate($, held => ({
-      ...held,
-      workers: [...held.workers, { id: agentId, team: 'orchestrator', stage: 'orchestrator', label: 'orchestrator', taskIds: [], status: 'running', startedAt: at, endedAt: null, runs: 1 }],
-    }))
+    const given = await tell($, run.id, 'orchestrator', [['Instructions', orchestratorPrompt(config)], ['Message', brief]])
+
+    await mutate($, (held, now) =>
+      logged(
+        {
+          ...held,
+          workers: [...held.workers, { id: agentId, team: 'orchestrator', stage: 'orchestrator', label: 'orchestrator', taskIds: [], status: 'running', startedAt: at, endedAt: null, runs: 1 }],
+        },
+        now,
+        'orchestrator started',
+        given,
+      ),
+    )
 
     return {
       result: [
@@ -1093,7 +1502,7 @@ export const register: Register = on => {
           teamsAt(config, 'build').map(team => team.name + ' (' + team.min + '-' + team.max + ')').join(', ') + '.',
         suite().length === 0 ? 'No test command is known (' + CONFIG_PATH + ', test.command): the orchestrator will ask for one.' : 'Tests: ' + suite().map(job => job.command).join(' ; '),
         configProblems.length === 0 ? '' : 'Problems in ' + CONFIG_PATH + ': ' + configProblems.join('; '),
-        'It runs in the background. Tell the person it has started and that /atelier board opens the board; questions and the reviews will reach you as messages.',
+        'It runs in the background. Tell the person it has started and that /atelier board opens the board, then end your turn: questions and the reviews will reach you as messages, each starting a turn of yours. Do not wait on the run or ask its status in a loop.',
       ]
         .filter(line => line !== '')
         .join('\n'),
@@ -1152,24 +1561,45 @@ export const register: Register = on => {
     const tasks = ids.length === 0 ? run.tasks : run.tasks.filter(task => ids.includes(task.id))
     const asked = typeof input.agents === 'number' ? Math.round(input.agents) : undefined
     const spec = await readSpec($, run)
-    const plans = chosen.flatMap(team => {
+    const plans: { team: Team; label: string; tasks: readonly Task[] }[] = []
+    const joined: Worker[] = []
+    const full: string[] = []
+
+    for (const team of chosen) {
       // A team named alone takes every task listed; under all, those it takes part in.
       const mine = named === 'all' ? tasks.filter(task => team.name in task.sides) : tasks
-      const count = Math.max(team.min, Math.min(team.max, asked ?? team.max))
+      const atWork = run.workers.filter(worker => worker.team === team.name && worker.status === 'running')
+      // A call that comes again while its agents work starts no second agent
+      // on a task: it waits on the one at work, within the team's max.
+      const free = mine.filter(task => !atWork.some(worker => worker.taskIds.includes(task.id)))
+      const count = Math.min(team.max - atWork.length, Math.max(team.min, Math.min(team.max, asked ?? team.max)))
       const taken = run.workers.filter(worker => worker.team === team.name).length
 
-      return mine.length === 0
-        ? []
-        : shareOut(mine, count).map((group, index) => ({ team, label: team.name + '-' + (taken + index + 1), tasks: group }))
-    })
+      joined.push(...atWork.filter(worker => worker.taskIds.some(id => mine.some(task => task.id === id))))
 
-    if (plans.length === 0) {
-      return { deny: 'No team takes part in these tasks.' }
+      if (free.length > 0 && count < 1) {
+        full.push(team.name)
+      } else if (free.length > 0) {
+        plans.push(...shareOut(free, count).map((group, index) => ({ team, label: team.name + '-' + (taken + index + 1), tasks: group })))
+      }
     }
 
-    const reports = await Promise.all(
-      plans.map(plan => runWorker($, run, plan.team, plan.label, plan.tasks, workerBrief(run, spec, plan.team, plan.label, plan.tasks))),
-    )
+    if (plans.length === 0 && joined.length === 0) {
+      return {
+        deny: full.length === 0 ? 'No team takes part in these tasks.' : 'The ' + full.join(', ') + ' team has its most agents at work: dispatch these tasks once one has reported.',
+      }
+    }
+
+    const reports = await Promise.all([
+      ...plans.map(plan => runWorker($, run, plan.team, plan.label, plan.tasks, workerBrief(run, spec, plan.team, plan.label, plan.tasks))),
+      ...joined.map(async (worker): Promise<string> => {
+        const waiting = awaited.get(worker.id)
+
+        return waiting === undefined
+          ? worker.label + ' (' + worker.taskIds.join(', ') + '): at work since an earlier call that no longer waits on it. No second agent was started: mcp__atelier__status shows when it has reported.'
+          : reportBlock(worker.label, worker.taskIds, await held($, waiting)) + '\n(' + worker.label + ' was already at work when this call came: no second agent was started.)'
+      }),
+    ])
 
     return { result: reports.join('\n\n') }
   })
@@ -1249,14 +1679,18 @@ export const register: Register = on => {
         const woken = [...holders].map(async ([agentId, ids]): Promise<string> => {
           const label = run.workers.find(worker => worker.id === agentId)?.label ?? agentId
           const waiting = waitReport($, agentId)
-          const isDelivered = await wake(agentId, 'From the orchestrator, on ' + ids.join(', ') + ':\n\n' + item.message + '\n\nFix it, then report again as before.')
+          const said = 'From the orchestrator, on ' + ids.join(', ') + ':\n\n' + item.message + '\n\nFix it, then report again as before.'
+          const isDelivered = await wake(agentId, said)
 
           if (!isDelivered) {
             reportWaiters.delete(agentId)
+            awaited.delete(agentId)
 
             // An agent that cannot be woken is replaced by a new one.
             return fresh(ids)
           }
+
+          const given = await tell($, run.id, label, [['Message', said]])
 
           await mutate($, (held, at) =>
             logged(
@@ -1266,12 +1700,13 @@ export const register: Register = on => {
               },
               at,
               'feedback to ' + label + ' on ' + ids.join(', '),
+              given,
             ),
           )
 
-          const report = await waiting
+          const report = await held($, waiting)
 
-          await mutate($, held => withSide(held, team.name, ids, sideAfter(report)))
+          await mutate($, current => withSide(current, team.name, ids, sideAfter(report)))
 
           return reportBlock(label, ids, report)
         })
@@ -1380,15 +1815,18 @@ export const register: Register = on => {
     const id = 'q' + (run.questions.length + 1)
     const answered = new Promise<string>(resolve => answerWaiters.set(id, resolve))
 
+    const asked = 'The orchestrator of run ' + run.id + ' has a question (' + id + ') and waits on the answer:\n\n' + question + '\n\nAnswer it yourself only if the spec or the person already settled it; otherwise ask the person. Then call mcp__atelier__answer with question_id "' + id + '".'
+    const given = await tell($, run.id, id, [['Message to the design lead', asked]])
+
     await mutate($, (held, at) =>
-      logged({ ...held, questions: [...held.questions, { id, text: question, askedAt: at, answer: null }] }, at, id + ' asked: ' + question.slice(0, 120)),
+      logged({ ...held, questions: [...held.questions, { id, text: question, askedAt: at, answer: null }] }, at, id + ' asked: ' + question.slice(0, 120), given),
     )
 
     // A turn of the lead's own, once the session is idle; the orchestrator
     // waits on the answer meanwhile.
-    outbox.push('The orchestrator of run ' + run.id + ' has a question (' + id + ') and waits on the answer:\n\n' + question + '\n\nAnswer it yourself only if the spec or the person already settled it; otherwise ask the person. Then call mcp__atelier__answer with question_id "' + id + '".')
+    outbox.push(asked)
 
-    return { result: 'Answer to ' + id + ': ' + (await answered) }
+    return { result: 'Answer to ' + id + ': ' + (await held($, answered)) }
   })
 
   on('tool.call', { tool: 'mcp__atelier__review' }, async ($, e) => {
@@ -1421,17 +1859,19 @@ export const register: Register = on => {
     // lead's, gathered into one message.
     await Promise.all(
       plans.map(async plan => {
+        const brief = reviewerBrief(run, spec, plan.angle, summary)
         const started = await startAgent({
           type: 'atelier:' + agentName(plan.team),
           description: 'atelier ' + plan.label + ' (' + run.id + ')',
-          prompt: reviewerBrief(run, spec, plan.angle, summary),
+          prompt: brief,
         })
         const agentId = started.agentId
+        const given = agentId === undefined ? undefined : await tell($, run.id, plan.label, [['Instructions', teamPrompt(plan.team)], ['Message', brief]])
 
         await mutate($, (held, at) =>
           agentId === undefined
             ? logged({ ...held, reviews: [...held.reviews, { label: plan.label, status: 'failed', text: 'did not start: ' + started.deny }] }, at, plan.label + ' did not start')
-            : logged({ ...held, workers: [...held.workers, { id: agentId, team: plan.team.name, stage: 'review', label: plan.label, taskIds: [], status: 'running', startedAt: at, endedAt: null, runs: 1 }] }, at, plan.label + ' started'),
+            : logged({ ...held, workers: [...held.workers, { id: agentId, team: plan.team.name, stage: 'review', label: plan.label, taskIds: [], status: 'running', startedAt: at, endedAt: null, runs: 1 }] }, at, plan.label + ' started', given),
         )
       }),
     )
@@ -1453,7 +1893,7 @@ export const register: Register = on => {
     const worker = run?.workers.find(item => item.id === e.agentId)
     const status = e.status === 'completed' ? 'done' : e.status === 'failed' ? 'failed' : 'stopped'
 
-    if (worker === undefined) {
+    if (run === null || worker === undefined) {
       const design = await read($, designAtom)
 
       if (design.some(agent => agent.id === e.agentId)) {
@@ -1466,6 +1906,8 @@ export const register: Register = on => {
       return next(e)
     }
 
+    const said = e.text.trim() === '' ? undefined : await tell($, run.id, worker.label + '-report', [['Report of ' + worker.label, e.text]])
+
     await mutate($, (held, at) =>
       logged(
         {
@@ -1477,8 +1919,12 @@ export const register: Register = on => {
         },
         at,
         worker.label + ' ' + (e.status === 'completed' ? 'reported' : e.status),
+        said,
       ),
     )
+
+    // An agent that ends has usually left files behind it.
+    void refreshChanges($).catch(() => undefined)
 
     if (worker.stage === 'orchestrator') {
       return next(e)
@@ -1582,6 +2028,14 @@ export const register: Register = on => {
 
   // The band above the prompt: who the person is talking to, on what, and
   // how far along it is. Reading the atoms here draws it again at each change.
+  // The row of one of the mod's tool calls shows its input in short; the
+  // full view (ctrl+o, --verbose) shows all of it.
+  on('ui.render', { component: 'ToolUse' }, ($, e, next) =>
+    String(e.props.tool).startsWith('mcp__atelier__') && e.props.isExpanded !== true
+      ? next({ ...e, props: { ...e.props, input: briefInput(e.props.input) } })
+      : next(e),
+  )
+
   on('ui.render', { component: 'AbovePrompt' }, async ($, e, next) => {
     if (e.props.hasSurvey || !(await read($, enabledAtom))) {
       return next(e)

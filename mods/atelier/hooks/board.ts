@@ -1,10 +1,15 @@
 import type { Focus, Phase, Run, Task, Worker } from '../types'
+import type { BoardChange, Changes } from './diff'
 
 export type BoardData = {
   run: Run | null
   /** The agents of the design stage. */
   design: readonly Worker[]
   focus: Focus | null
+  /** What the run changed in the working tree since it started; null where that is not known. */
+  changes: Changes | null
+  /** What agents were given and what they reported, by the name a log entry's detail carries. */
+  messages: Readonly<Record<string, string>>
   isEnabled: boolean
   /** The time the board was written, on the clock the run's times are from. */
   now: number
@@ -108,6 +113,17 @@ const CSS = [
   '@keyframes pulse{50%{opacity:.35}}',
   '.q{background:var(--panel);border:1px solid var(--amber);border-radius:10px;padding:10px 12px;margin-bottom:8px}.q.answered{border-color:var(--line)}.q .a{color:var(--dim);margin-top:4px}',
   '.log{background:var(--panel);border:1px solid var(--line);border-radius:10px;padding:8px 12px;font:12px/1.6 ui-monospace,monospace;max-height:260px;overflow:auto}.log span{color:var(--dim);display:inline-block;min-width:11ch;margin-right:1ch}',
+  '.log summary{cursor:pointer;list-style:none}.log summary::-webkit-details-marker{display:none}.log summary::after{content:" [+]";color:var(--accent);font-weight:600}.log details[open]>summary::after{content:" [−]"}',
+  '.log pre{margin:4px 0 10px;padding:8px 10px;border:1px solid var(--line);border-radius:8px;background:var(--bg);white-space:pre-wrap;word-break:break-word;font:12px/1.5 ui-monospace,monospace}',
+  '.log:has(details[open]){max-height:none}',
+  '.sum{color:var(--dim);margin:-4px 0 10px;font-size:13px}.plus{color:var(--green)}.minus{color:var(--red)}',
+  '.file{background:var(--panel);border:1px solid var(--line);border-radius:10px;margin-bottom:8px;overflow:hidden}',
+  '.file summary{padding:8px 12px;cursor:pointer;display:flex;gap:8px;align-items:center;flex-wrap:wrap}.file summary code{font:12.5px ui-monospace,monospace}',
+  '.file summary .counts{margin-left:auto;font:12px ui-monospace,monospace;white-space:nowrap}',
+  '.st{font:600 11px ui-monospace,monospace;width:18px;height:18px;border-radius:4px;display:inline-flex;align-items:center;justify-content:center;color:#fff;background:var(--blue)}',
+  '.st.added{background:var(--green)}.st.deleted{background:var(--red)}.st.renamed{background:var(--amber)}',
+  '.diff{margin:0;padding:6px 0;border-top:1px solid var(--line);font:12px/1.5 ui-monospace,monospace;overflow-x:auto;tab-size:4}',
+  '.diff span{display:block;padding:0 12px;white-space:pre;min-height:1.5em}.diff .a{background:rgba(47,125,79,.16)}.diff .d{background:rgba(185,58,50,.16)}.diff .h{color:var(--blue);background:rgba(44,98,168,.08)}.diff .m{color:var(--dim)}',
   '.empty{color:var(--dim);padding:26px 0}footer{color:var(--dim);font-size:12px;padding:0 28px 24px}',
 ].join('\n')
 
@@ -164,6 +180,47 @@ const workersHtml = (workers: readonly Worker[], now: number): string =>
         )
         .join('') +
       '</table>'
+
+const LETTER = { added: 'A', deleted: 'D', renamed: 'R', modified: 'M' } as const
+
+const fileHtml = (file: BoardChange): string =>
+  // The id is the file's own, so a page that loads itself again finds which ones were open.
+  '<details class="file" id="' + esc('f:' + file.path) + '"><summary>' +
+  '<span class="st ' + file.status + '" title="' + file.status + '">' + LETTER[file.status] + '</span>' +
+  '<code>' + (file.from === '' ? '' : esc(file.from) + ' &rarr; ') + esc(file.path) + '</code>' +
+  (file.owner === null ? '' : '<span class="chip">' + esc(file.owner) + '</span>') +
+  file.taskIds.map(id => '<span class="chip">' + esc(id) + '</span>').join('') +
+  '<span class="counts"><span class="plus">+' + file.added + '</span> <span class="minus">&minus;' + file.removed + '</span></span>' +
+  '</summary><pre class="diff">' +
+  (file.isBinary ? '<span class="m">Binary file.</span>' : '') +
+  file.lines
+    .map(line => {
+      const kind = line.startsWith('@@') ? 'h' : line.startsWith('+') ? 'a' : line.startsWith('-') ? 'd' : line.startsWith('\\') ? 'm' : ''
+
+      return '<span' + (kind === '' ? '' : ' class="' + kind + '"') + '>' + esc(line) + '</span>'
+    })
+    .join('') +
+  (file.hidden === 0 ? '' : '<span class="m">&hellip; ' + file.hidden + ' more lines</span>') +
+  '</pre></details>'
+
+const changesHtml = (changes: Changes | null, run: Run | null, now: number): string => {
+  if (changes === null || run === null) {
+    return ''
+  }
+
+  const added = changes.files.reduce((sum, file) => sum + file.added, 0)
+  const removed = changes.files.reduce((sum, file) => sum + file.removed, 0)
+
+  return (
+    '<h2>Changes</h2>' +
+    (changes.files.length === 0
+      ? '<div class="sum">Nothing has changed in the working tree since the run started (read ' + ago(now - changes.at) + ' ago).</div>'
+      : '<div class="sum">' + changes.files.length + ' file' + (changes.files.length === 1 ? '' : 's') + ' changed since the run started, ' +
+        '<span class="plus">+' + added + '</span> <span class="minus">&minus;' + removed + '</span>, read ' + ago(now - changes.at) + ' ago' +
+        (changes.isCut ? '; the diff is long and the board shows its start (' + esc(run.id) + '/changes.diff has it)' : '') + '.</div>' +
+        changes.files.map(fileHtml).join(''))
+  )
+}
 
 /** The whole page: its data is inline, and it loads itself again on a timer. */
 export const renderBoard = (data: BoardData): string => {
@@ -223,12 +280,30 @@ export const renderBoard = (data: BoardData): string => {
     run === null || run.log.length === 0
       ? ''
       : '<h2>Activity</h2><div class="log">' +
-        [...run.log].reverse().slice(0, 80).map(entry => '<div><span>' + ago(now - entry.at) + ' ago</span>' + esc(entry.text) + '</div>').join('') +
+        [...run.log]
+          .reverse()
+          .slice(0, 80)
+          .map(entry => {
+            const line = '<span>' + ago(now - entry.at) + ' ago</span>' + esc(entry.text)
+            const given = entry.detail === undefined ? '' : data.messages[entry.detail] ?? ''
+
+            // An entry that started or woke an agent opens on what the agent was given, a report on its text.
+            return given === ''
+              ? '<div>' + line + '</div>'
+              : '<details id="' + esc('m:' + entry.detail) + '"><summary>' + line + '</summary><pre>' + esc(given.slice(0, 40_000)) + (given.length > 40_000 ? '\n[cut]' : '') + '</pre></details>'
+          })
+          .join('') +
         '</div>'
 
+  // The page comes back as it was left: its scroll and the files that were
+  // open. It does not load itself again while text is selected in it.
   const script =
-    '(function(){var k="atelier-scroll";var y=sessionStorage.getItem(k);if(y)window.scrollTo(0,Number(y));' +
-    'setTimeout(function(){sessionStorage.setItem(k,String(window.scrollY));location.reload()},' + Math.round(data.refreshSeconds * 1000) + ')})()'
+    '(function(){var s=sessionStorage,k="atelier-scroll",o="atelier-open";' +
+    'JSON.parse(s.getItem(o)||"[]").forEach(function(i){var d=document.getElementById(i);if(d)d.open=true});' +
+    'var y=s.getItem(k);if(y)window.scrollTo(0,Number(y));' +
+    'setInterval(function(){if(String(window.getSelection())!=="")return;' +
+    's.setItem(o,JSON.stringify([].map.call(document.querySelectorAll("details[open]"),function(d){return d.id})));' +
+    's.setItem(k,String(window.scrollY));location.reload()},' + Math.round(data.refreshSeconds * 1000) + ')})()'
 
   return (
     '<!doctype html>\n<html lang="en"><head><meta charset="utf-8">' +
@@ -237,6 +312,7 @@ export const renderBoard = (data: BoardData): string => {
     header + '<main>' +
     '<h2>Tasks</h2>' + board +
     questions +
+    changesHtml(data.changes, run, now) +
     (run !== null && run.workers.length > 0 ? '<h2>Agents</h2>' + workersHtml(run.workers, now) : '') +
     (design.length > 0 ? '<h2>Design</h2>' + workersHtml(design, now) : '') +
     reviews + log +

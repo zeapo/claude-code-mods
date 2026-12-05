@@ -3,8 +3,9 @@ import { expect, mock, test } from 'claude-code/testing'
 import type { On } from 'claude-code'
 
 import { columnOf, renderBoard } from '../hooks/board'
-import { DEFAULT_CONFIG, TEMPLATE, agentName, parseConfig, teamsAt, template } from '../hooks/config'
+import { DEFAULT_CONFIG, GLOBAL_TEMPLATE, portable, TEMPLATE, agentName, parseConfig, teamsAt, template } from '../hooks/config'
 import { detect } from '../hooks/detect'
+import { parseDiff } from '../hooks/diff'
 import { globToRegExp, ownerOf, relativeTo } from '../hooks/globs'
 import type { Run, Task } from '../types'
 
@@ -50,6 +51,23 @@ const YAML = [
   '    max: 1',
 ].join('\n')
 
+// What git diff prints for a file added and a file deleted.
+const DIFF = [
+  'diff --git a/src/retry.ts b/src/retry.ts',
+  'new file mode 100644',
+  '--- /dev/null',
+  '+++ b/src/retry.ts',
+  '@@ -0,0 +1,2 @@',
+  '+export const retry = () => 1',
+  '+// <done>',
+  'diff --git a/tests/old.test.ts b/tests/old.test.ts',
+  'deleted file mode 100644',
+  '--- a/tests/old.test.ts',
+  '+++ /dev/null',
+  '@@ -1 +0,0 @@',
+  '-gone',
+].join('\n')
+
 type Spawn = { agentId: string; type: string; description: string; prompt: string }
 
 // A hook hears a path resolved from the folder the test runs in: the name it
@@ -68,6 +86,10 @@ const world = (on: On, files: Record<string, string> = {}) => {
     messages: [] as { to: string; text: string }[],
     commands: [] as string[],
     exitCode: 0,
+    tree: '',
+    diff: '',
+    waits: [] as string[],
+    stored: new Map<string, unknown>(),
   }
 
   const inProject = (path: string): string =>
@@ -81,7 +103,8 @@ const world = (on: On, files: Record<string, string> = {}) => {
     const names = new Map<string, 'file' | 'dir'>()
 
     for (const name of state.files.keys()) {
-      if (name.startsWith(prefix)) {
+      // A file outside the project, named by its whole path, is in no folder of the project.
+      if (name.startsWith(prefix) && (prefix !== '' || !name.startsWith('/'))) {
         const [first = '', ...rest] = name.slice(prefix.length).split('/')
 
         names.set(first, rest.length > 0 ? 'dir' : 'file')
@@ -99,6 +122,19 @@ const world = (on: On, files: Record<string, string> = {}) => {
   on('tool.register', (_, e) => ({ value: { tool: 'mcp__atelier__' + e.name } }))
   on('session.start', (_, e) => ({ cwd: e.cwd }))
   on('session.cwd', () => ({ value: '/proj' }))
+  // The person's home, where their own configs are, and the mod's store, which sessions share.
+  on('env.get', (_, e) => ({ value: e.name === 'HOME' ? '/home/u' : undefined }))
+  on('store.get', (_, e) => ({ value: state.stored.get(e.key) }))
+  on('store.set', (_, e) => {
+    state.stored.set(e.key, e.value)
+
+    return { value: undefined }
+  })
+  on('store.delete', (_, e) => {
+    state.stored.delete(e.key)
+
+    return { value: undefined }
+  })
   on('fs.read', (_, e) => {
     const found = state.files.get(inProject(e.path))
 
@@ -159,9 +195,32 @@ const world = (on: On, files: Record<string, string> = {}) => {
     return { isDelivered: true as const }
   })
   on('process.run', (_, e) => {
+    const done = (exitCode: number, stdout: string) => ({ value: { exitCode, stdout, stderr: '', isStdoutTruncated: false, isStderrTruncated: false } })
+
+    // What a tool waits beside while its agents work: over at once here, where no time passes.
+    if (e.argv[0] === 'sleep') {
+      state.waits.push(e.argv.join(' '))
+
+      return done(0, '')
+    }
+
+    // What names the repository, whichever worktree this is.
+    if (e.argv[0] === 'git' && e.argv[1] === 'rev-parse') {
+      return done(0, '/proj/.git\n')
+    }
+
+    // The snapshot of the working tree: no repository unless the test names a tree.
+    if (String(e.argv[2]).includes('git write-tree')) {
+      if (state.tree !== '' && e.argv[5] !== '') {
+        state.files.set(inProject(String(e.argv[6])), state.diff)
+      }
+
+      return done(state.tree === '' ? 3 : 0, state.tree)
+    }
+
     state.commands.push(e.argv.join(' '))
 
-    return { value: { exitCode: state.exitCode, stdout: 'suite output', stderr: '', isStdoutTruncated: false, isStderrTruncated: false } }
+    return done(state.exitCode, 'suite output')
   })
   on('tool.call', () => ({ result: {} }))
 
@@ -172,6 +231,11 @@ const world = (on: On, files: Record<string, string> = {}) => {
     agent: (label: string) => state.spawned.find(agent => agent.description.includes(label)),
     setExit: (code: number) => {
       state.exitCode = code
+    },
+    /** The project is a git repository whose working tree differs so from the run's start. */
+    setDiff: (tree: string, diff: string) => {
+      state.tree = tree
+      state.diff = diff
     },
   }
 }
@@ -272,6 +336,129 @@ test('the YAML names what it cannot read and keeps the defaults there', () => {
   // A max of 0 turns a team off.
   expect(teamsAt(config, 'build').map(team => team.name)).toEqual(['testers'])
   expect(parseConfig('teams: [').problems.length).toBe(1)
+})
+
+test('every agent runs at medium effort, on opus but the reviewers, on fable', () => {
+  const settings = (source: string) => Object.fromEntries(parseConfig(source).config.teams.map(team => [team.name, team.model + ' ' + team.effort]))
+
+  expect(settings('')).toEqual({ critics: 'opus medium', implementers: 'opus medium', testers: 'opus medium', reviewers: 'fable medium' })
+  expect([DEFAULT_CONFIG.orchestrator.model, DEFAULT_CONFIG.orchestrator.effort]).toEqual(['opus', 'medium'])
+  // A team takes the model and the effort of the built-in one it extends, unless it names its own.
+  expect(
+    settings('teams: { qa: { extends: testers }, audit: { extends: reviewers }, fast: { extends: reviewers, model: sonnet, effort: low }, docs: { stage: build, prompt: Write the docs. } }'),
+  ).toEqual({
+    critics: 'opus medium',
+    implementers: 'opus medium',
+    testers: 'opus medium',
+    reviewers: 'fable medium',
+    qa: 'opus medium',
+    audit: 'fable medium',
+    fast: 'sonnet low',
+    docs: 'opus medium',
+  })
+  // An empty model is still the session's subagent default.
+  expect(settings('orchestrator: { model: "" }\nteams: { reviewers: { model: "" } }').reviewers).toBe(' medium')
+  expect(parseConfig('orchestrator: { model: "" }').config.orchestrator.model).toBe('')
+  // The file init writes spells them out.
+  const written = (key: string) => TEMPLATE.split('\n').filter(line => line.startsWith('    ' + key + ': ')).map(line => line.trim())
+
+  expect(written('effort')).toEqual(['effort: medium', 'effort: medium', 'effort: medium', 'effort: medium'])
+  expect(written('model')).toEqual(['model: "opus"', 'model: "opus"', 'model: "opus"', 'model: "fable"'])
+  expect(TEMPLATE.includes('orchestrator:\n  model: "opus" ')).toBe(true)
+})
+
+test('a config of the person\'s own is laid over what the project told, each toolchain\'s testers included', () => {
+  const found = detect(['web/', 'web/package.json', 'web/src/', 'backend/', 'backend/Cargo.toml', 'backend/src/', 'backend/src/lib.rs'], {
+    'web/package.json': JSON.stringify({ scripts: { test: 'jest' }, devDependencies: { jest: '^29' } }),
+  })
+  const told = parseConfig(template(found)).config
+  const team = (config: typeof told, name: string) => config.teams.find(item => item.name === name)
+  const { config, problems } = parseConfig(
+    ['max_rounds: 5', 'teams:', '  testers: { model: sonnet, effort: low, max: 1, prompt: Be brief., paths: ["x/**"] }', '  reviewers: { min: 0 }'].join('\n'),
+    told,
+  )
+
+  expect(problems).toEqual([])
+  expect(config.maxRounds).toBe(5)
+  // What the project told stays where the file is silent.
+  expect(team(config, 'implementers')).toEqual(team(told, 'implementers'))
+  expect(config.test).toEqual(told.test)
+  expect(team(config, 'reviewers')?.min).toBe(0)
+
+  // The built-in testers stay off: each toolchain's team takes who runs it and how many, and keeps its files.
+  expect([team(config, 'testers')?.max, team(config, 'testers')?.effort]).toEqual([0, 'medium'])
+
+  for (const name of ['testers-node', 'testers-rust']) {
+    const [mine, before] = [team(config, name), team(told, name)]
+
+    expect([mine?.model, mine?.effort, mine?.min, mine?.max]).toEqual(['sonnet', 'low', 1, 1])
+    expect(mine?.prompt).toBe(before?.prompt + '\n\nBe brief.')
+    expect([mine?.paths, mine?.test]).toEqual([before?.paths, before?.test])
+  }
+
+  // A toolchain's team named itself is that team's alone, and has the last word.
+  const named = parseConfig('teams: { testers: { effort: low }, testers-rust: { effort: xhigh } }', told).config
+
+  expect([team(named, 'testers-node')?.effort, team(named, 'testers-rust')?.effort]).toEqual(['low', 'xhigh'])
+  // A wrong value is named once, though it is read for each team.
+  expect(parseConfig('teams: { testers: { effort: fast } }', told).problems).toEqual(['teams.testers.effort must be one of low, medium, high, xhigh, max'])
+  // The starter sets nothing.
+  expect(parseConfig(GLOBAL_TEMPLATE, told)).toEqual({ config: told, problems: [] })
+})
+
+test('what save keeps of a project is the person\'s own, and fits any other project', () => {
+  const nodeAndRust = detect(['web/', 'web/package.json', 'web/src/', 'backend/', 'backend/Cargo.toml', 'backend/src/', 'backend/src/lib.rs'], {
+    'web/package.json': JSON.stringify({ scripts: { test: 'jest' }, devDependencies: { jest: '^29' } }),
+  })
+  const written = template(nodeAndRust)
+
+  // A file as init wrote it sets nothing apart, whatever the project holds.
+  expect(portable(DEFAULT_CONFIG)).toBe(null)
+  expect(portable(parseConfig(written).config)).toBe(null)
+
+  // The person's own: rounds, efforts everywhere, one agent fewer for the implementers.
+  const mine = written.replace('max_rounds: 3', 'max_rounds: 5').replaceAll('effort: medium', 'effort: low').replace('    min: 1\n    max: 2\n', '    min: 1\n    max: 1\n')
+  const saved = portable(parseConfig(mine).config) ?? ''
+  const set = saved.split('\n').filter(line => line !== '' && !line.startsWith('#'))
+
+  expect(set).toEqual([
+    'max_rounds: 5',
+    'orchestrator:',
+    '  effort: low',
+    'teams:',
+    '  critics:',
+    '    effort: low',
+    '  implementers:',
+    '    max: 1',
+    '    effort: low',
+    // Each toolchain has its testers here and the built-in team is off: that is not said of other projects.
+    '  testers:',
+    '    effort: low',
+    '  reviewers:',
+    '    effort: low',
+  ])
+
+  // Laid over another project, it leaves what was read off that project as it is.
+  const other = parseConfig(
+    template(
+      detect(['package.json', 'pnpm-lock.yaml', 'src/', 'src/index.ts', 'tests/', 'tests/index.test.ts'], {
+        'package.json': JSON.stringify({ scripts: { test: 'vitest' }, devDependencies: { vitest: '^3' } }),
+      }),
+    ),
+  ).config
+  const laid = parseConfig(saved, other)
+  const project = (config: typeof other) => [config.test, config.teams.map(team => [team.name, team.paths, team.test, team.prompt, team.min])]
+
+  expect(laid.problems).toEqual([])
+  expect(project(laid.config)).toEqual(project(other))
+  expect(other.test.command).toBe('pnpm exec vitest run')
+  expect(laid.config.maxRounds).toBe(5)
+  expect(laid.config.teams.map(team => [team.name, team.max, team.effort])).toEqual([['critics', 3, 'low'], ['implementers', 1, 'low'], ['testers', 2, 'low'], ['reviewers', 3, 'low']])
+
+  // And over a project with a tester team for each toolchain, those teams stay on.
+  const both = parseConfig(saved, parseConfig(written).config).config
+
+  expect(both.teams.filter(team => team.base === 'testers').map(team => [team.name, team.max, team.effort])).toEqual([['testers', 0, 'medium'], ['testers-node', 2, 'low'], ['testers-rust', 2, 'low']])
 })
 
 test('the file /atelier init writes reads back as the defaults', () => {
@@ -387,13 +574,68 @@ test('a card moves with its teams and the verdict of the tests', () => {
   expect(columnOf({ ...both('working', 'reported'), verdict: 'red' })).toBe('working')
   expect(columnOf({ ...TASK, verdict: 'green' })).toBe('passing')
 
-  const run: Run = { id: 'r1', specPath: 'spec.md', startedAt: 0, phase: 'build', maxRounds: 3, tasks: [TASK], workers: [], questions: [], log: [], tests: null, reviews: [] }
-  const html = renderBoard({ run, design: [], focus: { ref: '#12', title: 'Retries' }, isEnabled: true, now: 5000, refreshSeconds: 3 })
+  const run: Run = {
+    id: 'r1',
+    specPath: 'spec.md',
+    startedAt: 0,
+    phase: 'build',
+    maxRounds: 3,
+    tasks: [TASK],
+    workers: [],
+    questions: [],
+    log: [
+      { at: 1000, text: 'run started with 1 task' },
+      { at: 2000, text: 'testers-1 started on T1', detail: 'm1.md' },
+    ],
+    tests: null,
+    reviews: [],
+    base: 'a'.repeat(40),
+  }
+  const board = { run, design: [], focus: { ref: '#12', title: 'Retries' }, isEnabled: true, now: 5000, refreshSeconds: 3 }
+  const html = renderBoard({ ...board, changes: null, messages: {} })
 
   expect(html.includes('Retry &lt;policy&gt;')).toBe(true)
   expect(html.includes('#12 Retries')).toBe(true)
   expect(html.includes('testers: pending')).toBe(true)
   expect(html.includes('location.reload()},3000')).toBe(true)
+  // Nothing was read of the working tree, and no message is known: no section, no entry to open.
+  expect(html.includes('<h2>Changes</h2>')).toBe(false)
+  expect(html.includes('<details id="m:')).toBe(false)
+
+  const full = renderBoard({
+    ...board,
+    changes: { at: 4000, isCut: false, files: parseDiff(DIFF).map(file => ({ ...file, owner: file.path.startsWith('src/') ? 'implementers' : null, taskIds: ['T1'] })) },
+    messages: { 'm1.md': '# Message\n\nWrite the <tests> of T1.' },
+  })
+
+  // The log's entry opens on what the agent was given.
+  expect(full.includes('<details id="m:m1.md"><summary>')).toBe(true)
+  expect(full.includes('Write the &lt;tests&gt; of T1.')).toBe(true)
+  // Each file the run changed, with whose it is, its counts and its lines.
+  expect(full.includes('2 files changed since the run started')).toBe(true)
+  expect(full.includes('<details class="file" id="f:src/retry.ts">')).toBe(true)
+  expect(full.includes('<code>src/retry.ts</code><span class="chip">implementers</span><span class="chip">T1</span>')).toBe(true)
+  expect(full.includes('<span class="a">+// &lt;done&gt;</span>')).toBe(true)
+  expect(full.includes('<span class="d">-gone</span>')).toBe(true)
+})
+
+test('a diff is read file by file, with its counts and what each file became', () => {
+  const [added, deleted] = parseDiff(DIFF)
+
+  expect([added?.path, added?.status, added?.added, added?.removed]).toEqual(['src/retry.ts', 'added', 2, 0])
+  expect(added?.lines).toEqual(['@@ -0,0 +1,2 @@', '+export const retry = () => 1', '+// <done>'])
+  expect([deleted?.path, deleted?.status, deleted?.added, deleted?.removed]).toEqual(['tests/old.test.ts', 'deleted', 0, 1])
+
+  // A long file keeps its first lines and the count of the rest.
+  expect([parseDiff(DIFF, 1)[0]?.lines.length, parseDiff(DIFF, 1)[0]?.hidden]).toEqual([1, 2])
+
+  const [renamed, binary] = parseDiff(
+    ['diff --git a/a.ts b/b.ts', 'similarity index 90%', 'rename from a.ts', 'rename to b.ts', 'diff --git a/logo.png b/logo.png', 'Binary files a/logo.png and b/logo.png differ', ''].join('\n'),
+  )
+
+  expect([renamed?.status, renamed?.from, renamed?.path, renamed?.lines.length]).toEqual(['renamed', 'a.ts', 'b.ts', 0])
+  expect(binary?.isBinary).toBe(true)
+  expect(parseDiff('')).toEqual([])
 })
 
 test('/atelier on briefs the lead and shows the band with the subject', async ($, on) => {
@@ -416,7 +658,10 @@ test('/atelier on briefs the lead and shows the band with the subject', async ($
   await engine.tick()
   expect(engine.files.get('.atelier/.gitignore')).toBe('runs/\n')
   expect(engine.files.get('.atelier/runs/board.html')?.includes('<title>atelier')).toBe(true)
-  expect(turnedOn.text?.includes('docs (build, 0-2, sonnet, medium)')).toBe(true)
+  // The reply is the config in force and the tests; the teams and the run are /atelier status's.
+  expect(turnedOn.text).toBe('atelier is on: the main loop is the design lead.\nConfig: .atelier/atelier.yml\nTests: npm test')
+  expect((await $.command.run(command('status'))).text?.includes('docs (build, 0-2, sonnet, medium)')).toBe(true)
+  expect((await $.command.run(command('reload'))).text).toBe('Config: .atelier/atelier.yml\nTests: npm test')
   expect(turnedOn.context?.[0]?.includes('design lead of a software factory')).toBe(true)
   expect(turnedOn.context?.[0]?.includes('atelier:critic (1 to 2 at once; at least 1 must have read a spec')).toBe(true)
   expect(turnedOn.context?.[0]?.includes('- docs: Write the user documentation of each task.')).toBe(true)
@@ -460,6 +705,7 @@ test('with atelier off there is no band, no note and no run', async ($, on) => {
 test('a run goes from dispatch to green tests to the reviews, each team on its own files', async ($, on) => {
   const engine = world(on, { '.atelier/atelier.yml': YAML, '.atelier/specs/retry.md': '# Retry\nretry(fn, times) calls fn again.' })
 
+  engine.setDiff('a'.repeat(40), DIFF)
   await $.session.start({ cwd: '/proj', surface: 'terminal', isInteractive: true })
   await $.command.run(command('on'))
 
@@ -478,6 +724,9 @@ test('a run goes from dispatch to green tests to the reviews, each team on its o
   const started = await starting
 
   expect(String(started.result ?? started.deny).includes('started on 2 tasks')).toBe(true)
+  // The lead is not to sit on the run: what needs it comes as a message.
+  expect(String(started.result).includes('then end your turn')).toBe(true)
+  expect(engine.waits).toEqual([])
   expect(engine.agent('orchestrator')?.type).toBe('atelier:orchestrator')
   expect(engine.files.get('.atelier/.gitignore')).toBe('runs/\n')
 
@@ -529,6 +778,10 @@ test('a run goes from dispatch to green tests to the reviews, each team on its o
 
   const reports = String((await dispatched).result)
 
+  // A tool that waits on its agents does so beside a process: the engine
+  // gives a hook ten seconds of its own, and a wait on a promise spends them.
+  expect(engine.waits.includes('sleep 20')).toBe(true)
+
   expect(reports.includes('implementers-1 (T1, T2): completed\nwrote src/retry.ts')).toBe(true)
   expect(reports.includes('testers-1 (T1, T2): completed')).toBe(true)
   expect(reports.includes('docs-1 (T1): completed')).toBe(true)
@@ -579,11 +832,23 @@ test('a run goes from dispatch to green tests to the reviews, each team on its o
   // The orchestrator's own report goes to the lead as the engine sends it.
   expect((await $.agent.report(report(orchestrator, 'atelier:orchestrator', 'Built in one round.'))).text).toBe('Built in one round.')
 
+  await engine.tick()
+
   const board = engine.files.get('.atelier/runs/board.html') ?? ''
 
   expect(board.includes('Retry policy')).toBe(true)
   expect(board.includes('docs: reported')).toBe(true)
   expect(board.includes('step done">done')).toBe(true)
+  // What the run changed since it started, each file with the team that owns it.
+  expect(board.includes('2 files changed since the run started')).toBe(true)
+  expect(board.includes('<code>src/retry.ts</code><span class="chip">implementers</span>')).toBe(true)
+  expect(board.includes('<code>tests/old.test.ts</code><span class="chip">testers</span>')).toBe(true)
+  // The log opens on what each agent was given, and on what it reported.
+  expect(board.includes('implementers-1 started on T1, T2</summary><pre># Instructions')).toBe(true)
+  expect(board.includes('Your files: src/retry.ts')).toBe(true)
+  expect(board.includes('implementers-1 reported</summary><pre># Report of implementers-1\n\nfixed the loop')).toBe(true)
+  expect(board.includes('retry(fn, 2) called fn once.')).toBe(true)
+  expect([...engine.files.keys()].filter(name => name.includes('/messages/')).length > 6).toBe(true)
 
   const ui = await $.ui.mount({ ...BAND, surface: 'terminal' })
   const rows = (await ui.findAll({ type: 'Text' })).map(row => row.text).join('\n')
@@ -607,13 +872,41 @@ test('the orchestrator sets how many agents a team gets, within its bounds', asy
 
   const orchestrator = engine.agent('orchestrator')?.agentId ?? ''
 
-  void $.tool.call(call('dispatch', { team: 'testers', agents: 9 }, orchestrator))
-  await engine.tick()
-  expect(engine.spawned.filter(agent => agent.type === 'atelier:tester').map(agent => agent.description.replace(/ \(.*/, ''))).toEqual(['atelier testers-1 on T1, T3', 'atelier testers-2 on T2'])
+  const first = $.tool.call(call('dispatch', { team: 'testers', agents: 9 }, orchestrator))
 
+  await engine.tick()
+
+  const testers = () => engine.spawned.filter(agent => agent.type === 'atelier:tester')
+
+  expect(testers().map(agent => agent.description.replace(/ \(.*/, ''))).toEqual(['atelier testers-1 on T1, T3', 'atelier testers-2 on T2'])
+
+  // The same call again while they work starts nobody: it waits on the same two.
+  const second = $.tool.call(call('dispatch', { team: 'all' }, orchestrator))
+
+  await engine.tick()
+  expect(testers().length).toBe(2)
+  // The implementers were not at work: that call started them, one agent a task at most.
+  expect(engine.spawned.filter(agent => agent.type === 'atelier:implementer').length).toBe(2)
+
+  for (const agent of testers()) {
+    await $.agent.report(report(agent.agentId, 'atelier:tester', 'tests written'))
+  }
+
+  expect(String((await first).result).includes('testers-1 (T1, T3): completed\ntests written')).toBe(true)
+
+  for (const agent of engine.spawned.filter(item => item.type === 'atelier:implementer')) {
+    await $.agent.report(report(agent.agentId, 'atelier:implementer', 'code written'))
+  }
+
+  const again = String((await second).result)
+
+  expect(again.includes('testers-2 (T2): completed\ntests written\n(testers-2 was already at work when this call came: no second agent was started.)')).toBe(true)
+  expect(again.includes('implementers-1 (T1, T3): completed\ncode written')).toBe(true)
+
+  // Once they have reported, a new dispatch is a new agent; none asked for is the team's min.
   void $.tool.call(call('dispatch', { team: 'implementers', agents: 0 }, orchestrator))
   await engine.tick()
-  expect(engine.spawned.filter(agent => agent.type === 'atelier:implementer').map(agent => agent.description.replace(/ \(.*/, ''))).toEqual(['atelier implementers-1 on T1, T2, T3'])
+  expect(engine.spawned.filter(agent => agent.type === 'atelier:implementer').map(agent => agent.description.replace(/ \(.*/, '')).at(-1)).toBe('atelier implementers-3 on T1, T2, T3')
   expect((await $.tool.call(call('dispatch', { team: 'docs' }, orchestrator))).deny?.includes('team: all, implementers, testers.')).toBe(true)
 })
 
@@ -714,7 +1007,10 @@ test('with no config the project is read: each toolchain has its testers and its
   expect(engine.commands.length).toBe(3)
 
   // /atelier init writes what was read, for the project to change.
-  expect((await $.command.run(command('init'))).text?.includes('Found here: JavaScript, jest, npm under web/ (web/package.json); Rust, cargo under backend/ (backend/Cargo.toml).')).toBe(true)
+  expect((await $.command.run(command('init'))).text).toBe(
+    'Wrote .atelier/atelier.yml. Found here: JavaScript, jest, npm under web/ (web/package.json); Rust, cargo under backend/ (backend/Cargo.toml).\n' +
+      'Tests: cd web && npm test ; cd backend && cargo test',
+  )
 
   const written = engine.files.get('.atelier/atelier.yml') ?? ''
 
@@ -722,4 +1018,129 @@ test('with no config the project is read: each toolchain has its testers and its
   expect(written.includes('    extends: testers')).toBe(true)
   expect(written.includes('      command: "cd backend && cargo test"')).toBe(true)
   expect(parseConfig(written).problems).toEqual([])
+})
+
+test('the row of an atelier tool call shows its input in short, and whole in the full view', async ($, on) => {
+  world(on)
+  // The engine's row, as far as this test goes: the input it was given to draw.
+  on('ui.render', ($, e) => {
+    const { Text } = $.ui.resolve(e)
+
+    return <Text>{JSON.stringify((e.props as { input?: unknown }).input)}</Text>
+  })
+  await $.session.start({ cwd: '/proj', surface: 'terminal', isInteractive: true })
+
+  const contract = '### Contract\n\n' + 'The command returns one sentence. '.repeat(200)
+  const row = (tool: string, input: unknown, isExpanded = false) =>
+    ({ plugin: 'atelier', component: 'ToolUse', props: { tool_use_id: 't1', tool, input, isRunning: false, isErrored: false, isInterrupted: false, isExpanded } }) as const
+  const start = { spec_path: '.atelier/specs/route-why.md', tasks: [{ id: 'T1', title: '/route why', contract, paths: { implementers: ['a.ts'] } }, { title: 'Docs', contract }] }
+
+  for (const surface of ['terminal', 'desktop', 'mobile'] as const) {
+    const short = await $.ui.mount({ ...row('mcp__atelier__start', start), surface })
+
+    expect((await short.find({ type: 'Text' }))?.text).toBe('{"spec_path":".atelier/specs/route-why.md","tasks":"T1 /route why; T2 Docs"}')
+    await short.unmount()
+
+    const whole = await $.ui.mount({ ...row('mcp__atelier__start', start, true), surface })
+
+    expect((await whole.find({ type: 'Text' }))?.text).toBe(JSON.stringify(start))
+    await whole.unmount()
+  }
+
+  const fed = await $.ui.mount({ ...row('mcp__atelier__feedback', { items: [{ team: 'testers', task_ids: ['T1', 'T2'], message: 'x'.repeat(300) }] }), surface: 'terminal' })
+
+  expect((await fed.find({ type: 'Text' }))?.text).toBe('{"items":"testers on T1, T2: ' + 'x'.repeat(79) + '…"}')
+  await fed.unmount()
+
+  // Another tool's row is left as it is.
+  const other = await $.ui.mount({ ...row('Bash', { command: 'y'.repeat(300) }), surface: 'terminal' })
+
+  expect((await other.find({ type: 'Text' }))?.text).toBe(JSON.stringify({ command: 'y'.repeat(300) }))
+  await other.unmount()
+})
+
+test('a global config applies where the project has no file, and the one chosen follows the repository', async ($, on) => {
+  const engine = world(on, {
+    'web/package.json': JSON.stringify({ scripts: { test: 'jest' }, devDependencies: { jest: '^29' } }),
+    'web/src/index.js': '',
+    '/home/u/.claude/atelier/default.yml': 'teams: { implementers: { model: sonnet } }',
+    '/home/u/.claude/atelier/fast.yml': 'max_rounds: 1\nteams: { testers: { effort: low } }\nnope: 1',
+  })
+  const run = async (args: string) => (await $.command.run(command(args))).text ?? ''
+  const last = (name: string) => engine.registered.findLast(spec => spec.name === name)
+
+  await $.session.start({ cwd: '/proj', surface: 'terminal', isInteractive: true })
+
+  // default.yml is laid over what the project told: its tests are still the project's.
+  const turnedOn = await run('on')
+
+  expect(turnedOn.includes('Config: read off this project: JavaScript, jest, npm under web/, with your global config "default" laid over it (/home/u/.claude/atelier/default.yml)')).toBe(true)
+  expect(turnedOn.includes('Tests: cd web && npm test')).toBe(true)
+  expect(last('implementer')?.model).toBe('sonnet')
+  expect(last('tester')?.effort).toBe('medium')
+
+  const listed = await run('use')
+
+  expect(listed.includes('Global configs in /home/u/.claude/atelier: default, fast.')).toBe(true)
+  expect(listed.includes('This repository uses: default.')).toBe(true)
+  // A name is a file's name there, and nothing else.
+  expect((await run('use ../fast')).includes('name is letters, digits')).toBe(true)
+  expect((await run('use slow')).includes('There is no /home/u/.claude/atelier/slow.yml.')).toBe(true)
+  expect(engine.stored.size).toBe(0)
+
+  // The one chosen is kept under the repository, which every worktree of it shares.
+  const used = await run('use fast')
+
+  expect(used.includes('This repository now uses "fast", in every worktree of it.')).toBe(true)
+  expect(used.includes('with your global config "fast" laid over it (/home/u/.claude/atelier/fast.yml)')).toBe(true)
+  expect(used.includes('problem: fast.yml: nope is not a key atelier knows')).toBe(true)
+  expect(engine.stored.get('use:/proj/.git')).toBe('fast')
+  expect(last('tester')?.effort).toBe('low')
+  expect(last('implementer')?.model === 'sonnet').toBe(false)
+
+  // With no file in the project, save writes a starter, and the repository uses it.
+  expect((await run('save mine')).includes('Wrote /home/u/.claude/atelier/mine.yml, a starter')).toBe(true)
+  expect(engine.files.get('/home/u/.claude/atelier/mine.yml')).toBe(GLOBAL_TEMPLATE)
+  expect(engine.stored.get('use:/proj/.git')).toBe('mine')
+  expect((await run('save mine')).includes('is already there')).toBe(true)
+  expect((await run('use')).includes('Global configs in /home/u/.claude/atelier: default, fast, mine.')).toBe(true)
+
+  // A config chosen that is no longer there is said, and the project's own reading stands.
+  engine.files.delete('/home/u/.claude/atelier/mine.yml')
+  expect((await run('reload')).includes('problem: the global config "mine" chosen for this repository is not at /home/u/.claude/atelier/mine.yml')).toBe(true)
+
+  await run('use default')
+  expect(engine.stored.has('use:/proj/.git')).toBe(false)
+  expect(last('implementer')?.model).toBe('sonnet')
+})
+
+test('a project\'s own file is the whole of its config, and save keeps it as a global one', async ($, on) => {
+  const engine = world(on, {
+    '.atelier/atelier.yml': 'teams: { testers: { max: 1 } }',
+    '/home/u/.claude/atelier/default.yml': 'teams: { implementers: { model: sonnet } }',
+  })
+  const run = async (args: string) => (await $.command.run(command(args))).text ?? ''
+
+  await $.session.start({ cwd: '/proj', surface: 'terminal', isInteractive: true })
+
+  const turnedOn = await run('on')
+
+  expect(turnedOn.includes('Config: .atelier/atelier.yml')).toBe(true)
+  expect(turnedOn.includes('global config')).toBe(false)
+  expect(engine.registered.findLast(spec => spec.name === 'implementer')?.model === 'sonnet').toBe(false)
+  expect((await run('use')).includes('This folder has its own .atelier/atelier.yml, which is the whole of its config')).toBe(true)
+
+  // Kept outside the project, what it sets of the person's own is there for a worktree that has no file.
+  const saved = await run('save mods')
+  const kept = engine.files.get('/home/u/.claude/atelier/mods.yml') ?? ''
+
+  expect(saved.includes('Saved to /home/u/.claude/atelier/mods.yml the models, efforts and agent counts .atelier/atelier.yml sets apart from the defaults.')).toBe(true)
+  expect(saved.includes('This repository now uses it, in each worktree that has no .atelier/atelier.yml.')).toBe(true)
+  expect(kept.split('\n').filter(line => line !== '' && !line.startsWith('#'))).toEqual(['teams:', '  testers:', '    max: 1'])
+  expect(engine.stored.get('use:/proj/.git')).toBe('mods')
+
+  // A file that sets nothing of the kind gives the starter, and never the project's paths or tests.
+  engine.files.set('.atelier/atelier.yml', 'test: { command: make check }\nteams: { implementers: { paths: ["app/**"] } }')
+  expect((await run('save plain')).includes('a starter with every key commented out, since .atelier/atelier.yml sets no model, effort or agent count apart from the defaults')).toBe(true)
+  expect(engine.files.get('/home/u/.claude/atelier/plain.yml')).toBe(GLOBAL_TEMPLATE)
 })

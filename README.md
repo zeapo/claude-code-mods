@@ -178,14 +178,7 @@ same time, and never the code. The orchestrator runs the tests, tells each team 
 and repeats until they pass, then starts reviewers whose reports come back to
 the lead, and so to you. The code is in [`mods/atelier`](mods/atelier).
 
-```
-you ── design lead (main loop) ──┬── critics            design: read the spec, one angle each
-                                 │
-                                 └── orchestrator ──┬── implementers ┐ build: one spec, separate
-                                       (background) ├── testers      ┘ files, no contact
-                                                    ├── your own build teams
-                                                    └── reviewers     review: report to the lead
-```
+<p align="center"><img src="mods/atelier/assets/atelier.svg" alt="Floor plan of atelier, in three rooms. In the design room you talk to the design lead, the main loop, which writes a spec ending in a contract cut into tasks and calls in critics on it before any run. The lead starts an orchestrator in the build room, which works in the background: it dispatches implementers, who write the code, and testers, who write the tests from the same contract, both at once and behind a glass partition: no messages between the teams, no writing the other's files, reading is open. Both end at the tests. A failure goes to the orchestrator, which judges whether the code or the test departs from the spec and wakes that team, the implementers, the testers or both, for up to max_rounds rounds; a pass goes on to the review room. Questions go up from the orchestrator to the lead and answers come down. The reviewers' reports go back to the lead, and so to you. A panel at the bottom shows the band above the prompt and the board." width="100%"></p>
 
 ### How it works
 
@@ -249,13 +242,15 @@ The orchestrator reads files but writes none: it acts through its own tools
 
 | Command | What it does |
 | --- | --- |
-| `/atelier on` | The main loop becomes the design lead for this session |
+| `/atelier on` | The main loop becomes the design lead for this session. It answers with the config in force and the test command, as `init`, `use` and `reload` do; `/atelier status` has the rest |
 | `/atelier off` | Back to an ordinary session; a run under way goes on |
 | `/atelier`, `/atelier status` | The subject, the teams, the run's phase, each task, the agents running, the questions waiting |
 | `/atelier board` | Opens the board in the browser |
 | `/atelier focus [#ref] [title]` | Sets the subject the band shows; alone, clears it |
 | `/atelier init` | Writes `.atelier/atelier.yml` from the toolchains found in the project, and `.atelier/.gitignore`. An existing file is left alone; `/atelier init force` writes it again |
-| `/atelier reload` | Reads `.atelier/atelier.yml` again |
+| `/atelier use [name]` | Alone, lists your global configs and the one this repository uses. With a name, chooses it for the repository, in every worktree that has no file of its own; `use default` goes back |
+| `/atelier save [name]` | Keeps as the global config `<name>` what the project's `.atelier/atelier.yml` sets of your own (models, efforts, agent counts), and uses it for this repository; with no project file, or nothing of the kind in it, writes a starter. Alone, writes `default`. `save <name> force` writes over an existing one |
+| `/atelier reload` | Reads the config again |
 | `/atelier stop` | Stops the run: the orchestrator is told at its next tool call; an agent mid-task finishes its turn |
 
 ### What it shows
@@ -276,9 +271,24 @@ again when it changes. `/atelier focus` sets it by hand.
 each change and that reloads by itself: the steps, a progress bar, one column
 per state (Backlog, In progress, Ready to test, Failing, Passing, Blocked)
 with a card per task showing each team's progress and the round it is at,
-then the questions, the agents and what they are on, the reviews and the
-activity log. The same state is in `.atelier/runs/<run>/state.json`, and the
-reviews in `.atelier/runs/<run>/review.md`.
+then the questions, what the run changed, the agents and what they are on,
+the reviews and the activity log.
+
+**Changes** lists every file that differs from the working tree as it was
+when the run started, with the team that owns it, its tasks and its added and
+removed lines; a file opens on its diff. It is read again every ten seconds
+while the run builds and each time an agent reports. Files you had changed
+before the run are not in it, and what you change during the run is. The whole
+diff is in `.atelier/runs/<run>/changes.diff`.
+
+In the **activity** log, an entry that started or woke an agent ends with
+`[+]`: it opens on what the agent was given, its team's instructions and the
+message with the spec, its tasks and its files. An agent's report, a question
+and the reviews open the same way on their text. The files are in
+`.atelier/runs/<run>/messages/`.
+
+The same state is in `.atelier/runs/<run>/state.json`, and the reviews in
+`.atelier/runs/<run>/review.md`.
 
 ### Options
 
@@ -303,24 +313,56 @@ key or value the mod cannot read is named by `/atelier status`.
 | `orchestrator` | | `model`, `effort`, `prompt`, `permission_mode`, as for a team |
 | `teams.<name>` | | One team; see below |
 
+**Global configs.** A config can also live outside any project, in
+`~/.claude/atelier/<name>.yml` (under `CLAUDE_CONFIG_DIR` when that is set),
+so that a new worktree, or a project you never ran `init` in, is set up your
+way. It applies only where the project has no `.atelier/atelier.yml`: what
+atelier reads off the project comes first, and the global file is laid over
+it. So it need hold only what is yours rather than the project's: models,
+efforts, how many agents, extra instructions. A key it leaves out is left as
+the project has it.
+
+- `default.yml` applies to every such project.
+- `/atelier use <name>` chooses another one for the repository. The choice
+  is kept with the repository, not with the folder, so every worktree of it
+  has it. `/atelier use default` goes back.
+- `/atelier save <name>` writes one from the project's own file: the models,
+  efforts, agent counts, permission modes, rounds and timeouts it sets apart
+  from the defaults, for the orchestrator and the four built-in teams. The
+  project's paths, test commands, prompts and teams of its own are left out,
+  so the file fits any project; add them by hand if you want them everywhere.
+  With no project file, or one that sets none of these, it writes a starter
+  with every key commented out.
+- Where a project has one tester team per toolchain, what the global file
+  says of `testers` goes to each of them: `model`, `effort`,
+  `permission_mode`, `min`, `max`, `tools`, `disallowed_tools`, and its
+  `prompt`, added to theirs. Their paths and tests stay their own.
+
+`/atelier status` names the files in force.
+
 A team works at one stage. Four ship with the mod, and any other name under
 `teams` is a team of your own: it either extends one of the four
 (`extends: testers`) or has a `stage` and a `prompt` of its own:
 
-| Team | Stage | `min`-`max` | What it does |
-| --- | --- | --- | --- |
-| `critics` | design | 0-3 | Challenge the spec, one angle each: feasibility, simplicity, contract |
-| `implementers` | build | 1-2 | Write the code of every task, never the tests |
-| `testers` | build | 1-2 | Write the tests of every task, never the code |
-| `reviewers` | review | 1-3 | Read the result, one angle each: spec, correctness, tests |
+| Team | Stage | `min`-`max` | Model | Effort | What it does |
+| --- | --- | --- | --- | --- | --- |
+| `critics` | design | 0-3 | opus | medium | Challenge the spec, one angle each: feasibility, simplicity, contract |
+| `implementers` | build | 1-2 | opus | medium | Write the code of every task, never the tests |
+| `testers` | build | 1-2 | opus | medium | Write the tests of every task, never the code |
+| `reviewers` | review | 1-3 | fable | medium | Read the result, one angle each: spec, correctness, tests |
+
+Every agent works from a spec or a contract that is already exact, and a run
+waits on its slowest agent, so they all run at medium effort, the
+orchestrator included. They run on opus, but for the reviewers: what they let
+through is what you get, so they run on fable.
 
 | Team key | Meaning |
 | --- | --- |
 | `stage` | `design`, `build` or `review`. Fixed for the four built-in teams |
 | `extends` | For a team of your own: the built-in team whose stage, instructions and bounds it takes, with its own `paths`, and its `prompt` added. This is how a project has one tester team per toolchain |
 | `min`, `max` | The fewest and the most agents of the team at once, 0 to 8. `max: 0` turns the team off. Design: `min` is how many must have read a spec before a run starts. Build: the orchestrator picks a number between the two, one agent per task at most. Review: a light review runs `min`, a full one `max` |
-| `model` | An alias (`haiku`, `sonnet`, `opus`) or a full id; empty is the session's subagent default |
-| `effort` | `low`, `medium`, `high` (the default), `xhigh` or `max` |
+| `model` | An alias (`haiku`, `sonnet`, `opus`, `fable`) or a full id; `""` is the session's subagent default. `opus` by default, for the orchestrator too; `fable` for `reviewers` and a team that extends them |
+| `effort` | `low`, `medium`, `high`, `xhigh` or `max`; `medium` by default, for the orchestrator too |
 | `prompt` | Added to a built-in team's instructions; the instructions of a team of your own |
 | `description` | One line the lead and the orchestrator read to know what the team is for |
 | `permission_mode` | How its agents' permission asks are decided: `default`, `acceptEdits`, `plan`, `auto`, `dontAsk`, `bypassPermissions`, or `""` for the session's. A build team has `acceptEdits` unless set, the others the session's |
@@ -402,6 +444,12 @@ not the workflow itself.
   tool calls wait on: a call then answers at `agent_timeout_minutes`. Start a
   new run rather than editing the mod mid-run.
 - One run at a time in a session.
+- The board's Changes need a git repository: elsewhere the section is left
+  out. An untracked file over 1 MB is not in it, nor is a file git ignores.
+- A tool of the orchestrator's that waits on agents does so beside a `sleep`
+  process, which the engine does not count against the tool's ten seconds.
+  Where there is no `sleep` to run, the wait is cut and the orchestrator
+  follows the run through `status` instead.
 - A run spends many agents' worth of tokens; the teams' `max`, models and
   efforts are where to hold that down.
 

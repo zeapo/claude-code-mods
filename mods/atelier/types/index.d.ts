@@ -51,7 +51,8 @@ export type Question = {
   answer: string | null
 }
 
-export type LogEntry = { at: number; text: string }
+/** detail names the file of the run's messages/ folder that holds what was said then: what an agent was given, or what it reported. */
+export type LogEntry = { at: number; text: string; detail?: string }
 
 /** The last test command run; exitCode is null when it did not finish. */
 export type TestRun = {
@@ -76,6 +77,12 @@ export type Run = {
   log: LogEntry[]
   tests: TestRun | null
   reviews: Review[]
+  /**
+   * The git tree of the working tree as the run started, which its changes
+   * are read against; null outside a git repository. Absent from a run an
+   * earlier version stored: read it as null.
+   */
+  base: string | null
 }
 
 /** What the session is working on, as the band shows it: a name, and a ticket or branch. */
