@@ -60,7 +60,10 @@ export type Config = {
   teams: Team[]
 }
 
-const SOLO: Solo = { model: '', effort: 'high', prompt: '', permissionMode: '' }
+// Every agent runs at medium effort: it works from a spec or a contract that
+// is already exact, and a run waits on its slowest agent. All run on opus but
+// the reviewers, below, who are the last to read the result.
+const SOLO: Solo = { model: 'opus', effort: 'medium', prompt: '', permissionMode: '' }
 
 const TEAM = { ...SOLO, isBuiltin: true, paths: [], test: { command: '', taskCommand: '' }, angles: [], tools: [], disallowedTools: [] }
 
@@ -121,6 +124,8 @@ export const DEFAULT_CONFIG: Config = {
       description: 'Read the result of a run once its tests pass, one angle each.',
       min: 1,
       max: 3,
+      // What they let through is what the person gets: the strongest model.
+      model: 'fable',
       angles: [
         { name: 'spec', focus: 'Does the code do what the spec says, all of it and nothing else? List each departure.' },
         { name: 'correctness', focus: 'Bugs, unhandled errors and edge cases, races, unsafe input handling.' },
@@ -142,6 +147,8 @@ const EFFORTS = ['low', 'medium', 'high', 'xhigh', 'max']
 const MODES = ['default', 'acceptEdits', 'plan', 'auto', 'dontAsk', 'bypassPermissions']
 const STAGES = ['design', 'build', 'review']
 const SOLO_KEYS = ['model', 'effort', 'prompt', 'permission_mode']
+// What a built-in team's entry hands down to the teams that extend it in the base.
+const HANDED_DOWN = ['model', 'effort', 'permission_mode', 'min', 'max', 'tools', 'disallowed_tools']
 const TEAM_KEYS = [...SOLO_KEYS, 'stage', 'extends', 'description', 'min', 'max', 'paths', 'test', 'angles', 'tools', 'disallowed_tools']
 const TAKEN = ['lead', 'orchestrator', 'critic', 'implementer', 'tester', 'reviewer']
 const MOST_AGENTS = 8
@@ -158,7 +165,12 @@ const isFields = (value: unknown): value is Fields =>
  * name the mod does not ship is the project's own: it needs a stage and its
  * instructions.
  */
-export const parseConfig = (text: string): { config: Config; problems: string[] } => {
+/**
+ * Reads a config file over a base: a key the file leaves out keeps the base's
+ * value. A project's own file reads over the defaults; a config kept outside
+ * the project reads over what was read off the project.
+ */
+export const parseConfig = (text: string, base: Config = DEFAULT_CONFIG): { config: Config; problems: string[] } => {
   const problems: string[] = []
   let root: unknown
 
@@ -167,15 +179,15 @@ export const parseConfig = (text: string): { config: Config; problems: string[] 
   } catch (error) {
     const message = error instanceof Error ? error.message : String(error)
 
-    return { config: DEFAULT_CONFIG, problems: ['not valid YAML: ' + (message.split('\n')[0] ?? '')] }
+    return { config: base, problems: ['not valid YAML: ' + (message.split('\n')[0] ?? '')] }
   }
 
   if (root === null || root === undefined) {
-    return { config: DEFAULT_CONFIG, problems }
+    return { config: base, problems }
   }
 
   if (!isFields(root)) {
-    return { config: DEFAULT_CONFIG, problems: ['the file must hold a mapping at its top level'] }
+    return { config: base, problems: ['the file must hold a mapping at its top level'] }
   }
 
   const fieldsAt = (owner: Fields, key: string, where: string, known?: readonly string[]): Fields => {
@@ -325,12 +337,18 @@ export const parseConfig = (text: string): { config: Config; problems: string[] 
     }
   }
 
-  const base = DEFAULT_CONFIG
+  const builtins = base.teams.filter(team => team.isBuiltin)
   const test = fieldsAt(root, 'test', 'test', ['command', 'task_command', 'timeout_seconds'])
   const board = fieldsAt(root, 'board', 'board', ['refresh_seconds'])
   const lead = fieldsAt(root, 'lead', 'lead', ['prompt'])
   const orchestrator = fieldsAt(root, 'orchestrator', 'orchestrator', SOLO_KEYS)
   const listed = fieldsAt(root, 'teams', 'teams')
+
+  // Where the base gave each toolchain a team of its own that extends a
+  // built-in one, what the file says of the built-in team is said of them:
+  // who runs them and how many, not their files. The built-in team stays as
+  // the base has it, off.
+  const heirsOf = (name: string): Team[] => base.teams.filter(team => !team.isBuiltin && team.base === name)
 
   const teams = base.teams.map(team => {
     const where = 'teams.' + team.name
@@ -340,7 +358,22 @@ export const parseConfig = (text: string): { config: Config; problems: string[] 
       problems.push(where + '.stage is ' + team.stage + ' and cannot be changed')
     }
 
-    return teamAt(fields, where, team)
+    if (team.isBuiltin && heirsOf(team.name).length > 0) {
+      return team
+    }
+
+    const parent = team.isBuiltin ? undefined : builtins.find(item => item.name === team.base)
+
+    if (parent === undefined) {
+      return teamAt(fields, where, team)
+    }
+
+    const said = fieldsAt(listed, parent.name, 'teams.' + parent.name, TEAM_KEYS)
+    const handed = Object.fromEntries(Object.entries(said).filter(([key]) => HANDED_DOWN.includes(key)))
+    const under = teamAt(handed, 'teams.' + parent.name, team)
+    const more = typeof said.prompt === 'string' ? said.prompt.trim() : ''
+
+    return teamAt(fields, where, { ...under, prompt: [under.prompt, more].filter(part => part !== '').join('\n\n') })
   })
 
   for (const name of Object.keys(listed)) {
@@ -356,8 +389,8 @@ export const parseConfig = (text: string): { config: Config; problems: string[] 
     }
 
     const fields = fieldsAt(listed, name, where, TEAM_KEYS)
-    const extended = textAt(fields, 'extends', where, '', base.teams.map(team => team.name))
-    const parent = base.teams.find(team => team.name === extended)
+    const extended = textAt(fields, 'extends', where, '', builtins.map(team => team.name))
+    const parent = builtins.find(team => team.name === extended)
 
     if (parent !== undefined) {
       // A built-in team's instructions and bounds under another name, with files of its own.
@@ -373,7 +406,7 @@ export const parseConfig = (text: string): { config: Config; problems: string[] 
     const team = teamAt(fields, where, { ...TEAM, isBuiltin: false, base: '', name, stage: 'build', description: '', min: 0, max: 1, permissionMode: stage === 'build' ? BUILD_MODE : '' })
 
     if (stage === '' || team.prompt === '') {
-      problems.push(where + ' is a team of your own: it needs a stage (' + STAGES.join(', ') + ') and a prompt, its instructions, or extends: one of ' + base.teams.map(item => item.name).join(', '))
+      problems.push(where + ' is a team of your own: it needs a stage (' + STAGES.join(', ') + ') and a prompt, its instructions, or extends: one of ' + builtins.map(item => item.name).join(', '))
       continue
     }
 
@@ -395,7 +428,8 @@ export const parseConfig = (text: string): { config: Config; problems: string[] 
     teams,
   }
 
-  return { config, problems }
+  // A built-in team's keys are read once for each team they are handed down to.
+  return { config, problems: [...new Set(problems)] }
 }
 
 const pad = (name: string): string => ' '.repeat(Math.max(1, 22 - name.length))
@@ -406,7 +440,7 @@ const teamLines = (team: Team, note: string, first: readonly string[] = []): str
   ...first,
   '    min: ' + team.min,
   '    max: ' + team.max,
-  '    model: ""',
+  '    model: ' + JSON.stringify(team.model),
   '    effort: ' + team.effort,
   ...(team.permissionMode === '' ? [] : ['    permission_mode: ' + team.permissionMode + '   # its file edits are not asked about; default asks']),
   ...(team.prompt === '' ? [] : ['    prompt: ' + JSON.stringify(team.prompt)]),
@@ -467,8 +501,8 @@ export const template = (toolchains: readonly Toolchain[] = []): string => {
     '  prompt: ""             # added to its brief',
     '',
     'orchestrator:',
-    '  model: ""              # an alias or a full id; empty is the session\'s subagent default',
-    '  effort: high           # low, medium, high, xhigh, max',
+    '  model: ' + JSON.stringify(DEFAULT_CONFIG.orchestrator.model) + '          # an alias or a full id; "" is the session\'s subagent default',
+    '  effort: ' + DEFAULT_CONFIG.orchestrator.effort + '         # low, medium, high, xhigh, max',
     '  prompt: ""             # added to its instructions',
     '',
     '# A team works at one stage: design (called in by the lead on the spec),',
@@ -533,6 +567,108 @@ export const template = (toolchains: readonly Toolchain[] = []): string => {
     '  #   max: 1',
     '',
   ].join('\n')
+}
+
+/**
+ * The starter of a config kept outside any project: nothing is set, so that
+ * what is read off each project shows through.
+ */
+export const GLOBAL_TEMPLATE = [
+  '# atelier: a config of your own, kept outside any project.',
+  '#',
+  '# It applies to a project that has no .atelier/atelier.yml. What atelier reads',
+  '# off the project comes first (its tests, its paths, one tester team for each',
+  '# toolchain), and what is set here is laid over it. So keep here what is',
+  '# yours rather than the project\'s: models, efforts, how many agents, extra',
+  '# instructions. Every key of .atelier/atelier.yml can be set; a key left out',
+  '# is left as the project has it.',
+  '#',
+  '# default.yml applies to every such project. A file of another name applies',
+  '# to the repositories you chose it for with /atelier use <name>, in every',
+  '# worktree of theirs.',
+  '',
+  '# max_rounds: 3',
+  '',
+  '# orchestrator:',
+  '#   model: opus          # an alias or a full id; "" is the session\'s subagent default',
+  '#   effort: medium       # low, medium, high, xhigh, max',
+  '',
+  'teams:',
+  '  # What is said of testers is said of each toolchain\'s tester team too.',
+  '  # implementers:',
+  '  #   model: opus',
+  '  #   effort: medium',
+  '  #   max: 2',
+  '  # testers:',
+  '  #   effort: medium',
+  '  # reviewers:',
+  '  #   model: fable',
+  '  #   effort: medium',
+  '  #   min: 1             # a light review runs min agents, a full one max',
+  '  #   max: 3',
+  '  # critics:',
+  '  #   max: 3',
+  '',
+].join('\n')
+
+/**
+ * What a config sets apart from the defaults, of what is the person's rather
+ * than the project's: who runs each team and how many, the rounds and the
+ * timeouts. As a file to keep outside any project; null when nothing differs.
+ * Paths, test commands, prompts and the teams of a project's own are left
+ * out: a file that held them would carry one project into every other.
+ */
+export const portable = (config: Config): string | null => {
+  const differing = (pairs: readonly [key: string, value: string | number, usual: string | number][], indent: string): string[] =>
+    pairs.filter(([, value, usual]) => value !== usual).map(([key, value]) => indent + key + ': ' + (value === '' ? '""' : value))
+  const solo = (mine: Solo, usual: Solo): [string, string | number, string | number][] => [
+    ['model', mine.model, usual.model],
+    ['effort', mine.effort, usual.effort],
+    ['permission_mode', mine.permissionMode, usual.permissionMode],
+  ]
+  const top = differing(
+    [
+      ['max_rounds', config.maxRounds, DEFAULT_CONFIG.maxRounds],
+      ['agent_timeout_minutes', config.agentTimeoutMinutes, DEFAULT_CONFIG.agentTimeoutMinutes],
+    ],
+    '',
+  )
+  const timeout = differing([['timeout_seconds', config.test.timeoutSeconds, DEFAULT_CONFIG.test.timeoutSeconds]], '  ')
+  const refresh = differing([['refresh_seconds', config.boardRefreshSeconds, DEFAULT_CONFIG.boardRefreshSeconds]], '  ')
+  const orchestrator = differing(solo(config.orchestrator, DEFAULT_CONFIG.orchestrator), '  ')
+  const teams = DEFAULT_CONFIG.teams.flatMap(usual => {
+    const own = config.teams.find(team => team.name === usual.name)
+    // Where each toolchain has a team of its own, the built-in one is off and
+    // they hold who runs it and how many: off is the project's, not the person's.
+    const heir = config.teams.find(team => !team.isBuiltin && team.base === usual.name)
+    const mine = own !== undefined && own.max === 0 && heir !== undefined ? heir : own
+    const lines = mine === undefined ? [] : differing([['min', mine.min, usual.min], ['max', mine.max, usual.max], ...solo(mine, usual)], '    ')
+
+    return lines.length === 0 ? [] : ['  ' + usual.name + ':', ...lines]
+  })
+  const body = [
+    ...top,
+    ...(timeout.length === 0 ? [] : ['test:', ...timeout]),
+    ...(refresh.length === 0 ? [] : ['board:', ...refresh]),
+    ...(orchestrator.length === 0 ? [] : ['orchestrator:', ...orchestrator]),
+    ...(teams.length === 0 ? [] : ['teams:', ...teams]),
+  ]
+
+  return body.length === 0
+    ? null
+    : [
+        '# atelier: a config of your own, kept outside any project.',
+        '#',
+        '# It applies to a project that has no .atelier/atelier.yml, laid over what',
+        '# atelier reads off that project. It holds what a project\'s file set apart',
+        '# from the defaults, of what is yours: models, efforts, how many agents,',
+        '# permission modes, rounds and timeouts. Every other key of',
+        '# .atelier/atelier.yml can be set here too; a key left out is left as the',
+        '# project has it.',
+        '',
+        ...body,
+        '',
+      ].join('\n')
 }
 
 /** The file of a project nothing was found in: every key at its default. */
