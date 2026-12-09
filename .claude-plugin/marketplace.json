@@ -13,7 +13,7 @@
     {
       "name": "atelier",
       "source": "./mods/atelier",
-      "description": "A software factory in one session: the main loop is your design lead, critics challenge the design, and an orchestrator keeps implementers and testers, who cannot talk to each other, in step until the tests pass and reviewers report back, with a live HTML board and a per-project YAML for the teams."
+      "description": "A software factory in one session: the main loop is your design lead, critics challenge the design, and a run takes the spec through stages like a CI pipeline (build, tests, review), each able to send it back to an earlier one, with implementers and testers who cannot talk to each other, a live HTML board, a workflow editor and a per-project YAML for the stages and teams."
     }
   ]
 }

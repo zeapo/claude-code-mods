@@ -1,4 +1,5 @@
-import type { Focus, Phase, Run, Task, Worker } from '../types'
+import type { Focus, Pass, Return, Run, StageDef, Task, Worker } from '../types'
+import { DEFAULT_CONFIG } from './config'
 import type { BoardChange, Changes } from './diff'
 
 export type BoardData = {
@@ -14,6 +15,8 @@ export type BoardData = {
   /** The time the board was written, on the clock the run's times are from. */
   now: number
   refreshSeconds: number
+  /** The config's stages, shown while there is no run; the defaults when left out. */
+  stages?: readonly StageDef[]
 }
 
 /** The column a task's card sits in. */
@@ -51,20 +54,22 @@ export const columnOf = (task: Task): Column => {
   return sides.every(side => side === 'pending') ? 'backlog' : 'ready'
 }
 
-/** The steps the band and the board both show; a run that was stopped stays at its last. */
-export const STEPS = ['design', 'build', 'review', 'done'] as const
+/** The steps the band and the board both show: the stages of the run, or of the config while there is none, then done. */
+export const stepsOf = (run: Run | null, stages: readonly StageDef[]): string[] => [...(run?.stages ?? stages).map(stage => stage.name), 'done']
 
-export type Step = (typeof STEPS)[number]
+/** A return under way, in words: "tests sent back to build, round 2 of 3". */
+export const returnLine = (back: Return): string => back.from + ' sent back to ' + back.to + ', round ' + back.round + ' of ' + back.rounds
 
-export const stepOf = (run: Run | null): Step => {
-  if (run === null) {
-    return 'design'
-  }
+/** The return the run is in while it is under way, the latest when several are; undefined when none. */
+export const returnOf = (run: Run | null): Return | undefined => (run?.phase === 'running' ? run.returning.at(-1) : undefined)
 
-  const byPhase: Record<Phase, Step> = { build: 'build', review: 'review', done: 'done', stopped: 'build' }
-
-  return byPhase[run.phase]
-}
+/**
+ * The step under way among steps: the run's stage, and done once it is over;
+ * a run that was stopped stays at the stage it was at. With no run, design
+ * where the pipeline has it. -1: none.
+ */
+export const stepOf = (run: Run | null, steps: readonly string[]): number =>
+  run === null ? steps.indexOf('design') : run.phase === 'done' ? steps.length - 1 : steps.indexOf(run.stage)
 
 const esc = (text: string): string =>
   text.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;')
@@ -125,16 +130,19 @@ const CSS = [
   '.diff{margin:0;padding:6px 0;border-top:1px solid var(--line);font:12px/1.5 ui-monospace,monospace;overflow-x:auto;tab-size:4}',
   '.diff span{display:block;padding:0 12px;white-space:pre;min-height:1.5em}.diff .a{background:rgba(47,125,79,.16)}.diff .d{background:rgba(185,58,50,.16)}.diff .h{color:var(--blue);background:rgba(44,98,168,.08)}.diff .m{color:var(--dim)}',
   '.empty{color:var(--dim);padding:26px 0}footer{color:var(--dim);font-size:12px;padding:0 28px 24px}',
+  '.back{margin-top:8px;color:var(--amber);font-weight:600}',
+  '.v-pass{color:var(--green)}.v-fail{color:var(--red)}.v-stop{color:var(--red);font-weight:600}',
 ].join('\n')
 
-const stepsHtml = (run: Run | null): string => {
-  const now = STEPS.indexOf(stepOf(run))
+const stepsHtml = (run: Run | null, stages: readonly StageDef[]): string => {
+  const steps = stepsOf(run, stages)
+  const now = stepOf(run, steps)
   const isStopped = run?.phase === 'stopped'
 
-  return STEPS.map((step, index) => {
+  return steps.map((step, index) => {
     const state = index < now || run?.phase === 'done' ? 'done' : index === now ? (isStopped ? 'halt' : 'now') : ''
 
-    return '<span class="step ' + state + '">' + step + (index === now && isStopped ? ' (stopped)' : '') + '</span>'
+    return '<span class="step ' + state + '">' + esc(step) + (index === now && isStopped ? ' (stopped)' : '') + '</span>'
   }).join('<span class="sub">&rarr;</span>')
 }
 
@@ -156,13 +164,14 @@ const barHtml = (tasks: readonly Task[]): string => {
   )
 }
 
-const cardHtml = (task: Task, run: Run): string =>
+const cardHtml = (task: Task): string =>
   '<div class="card ' + columnOf(task) + '">' +
   '<div class="id">' + esc(task.id) + '</div>' +
   '<div class="title">' + esc(task.title) + '</div>' +
   '<div class="chips">' +
   Object.entries(task.sides).map(([team, side]) => '<span class="chip ' + side + '">' + esc(team) + ': ' + side + '</span>').join('') +
-  (task.rounds > 0 ? '<span class="chip">round ' + task.rounds + '/' + Math.max(run.maxRounds, task.rounds) + '</span>' : '') +
+  // How many times the task was sent back to its teams: returns cap the run, not the task.
+  (task.rounds > 0 ? '<span class="chip">round ' + task.rounds + '</span>' : '') +
   '</div>' +
   (task.note === '' ? '' : '<div class="note">' + esc(task.note) + '</div>') +
   '</div>'
@@ -170,11 +179,11 @@ const cardHtml = (task: Task, run: Run): string =>
 const workersHtml = (workers: readonly Worker[], now: number): string =>
   workers.length === 0
     ? ''
-    : '<table><tr><th>Agent</th><th>Team</th><th>Tasks</th><th>Status</th><th>Time</th></tr>' +
+    : '<table><tr><th>Agent</th><th>Team</th><th>Stage</th><th>Tasks</th><th>Status</th><th>Time</th></tr>' +
       workers
         .map(
           worker =>
-            '<tr><td>' + esc(worker.label) + '</td><td>' + esc(worker.team) + '</td><td>' + esc(worker.taskIds.join(', ')) + '</td>' +
+            '<tr><td>' + esc(worker.label) + '</td><td>' + esc(worker.team) + '</td><td>' + esc(worker.stage) + '</td><td>' + esc(worker.taskIds.join(', ')) + '</td>' +
             '<td><span class="dot ' + worker.status + '"></span>' + worker.status + (worker.runs > 1 ? ' (run ' + worker.runs + ')' : '') + '</td>' +
             '<td>' + ago((worker.endedAt ?? now) - worker.startedAt) + '</td></tr>',
         )
@@ -222,6 +231,28 @@ const changesHtml = (changes: Changes | null, run: Run | null, now: number): str
   )
 }
 
+/** What became of a pass, in a word or two. */
+const passState = (pass: Pass): string =>
+  pass.verdict === 'pass' ? 'passed' : pass.verdict === 'fail' ? 'failed' : pass.verdict === 'stop' ? 'stopped the run' : pass.state === 'over' ? 'cut short' : pass.state === 'asking' ? 'waiting for the lead' : 'at work'
+
+/** Each time a stage worked, in order: what it came to, where it sent the run, and its report's start. */
+const passesHtml = (run: Run | null): string =>
+  run === null || run.passes.length === 0
+    ? ''
+    : '<h2>Stages</h2><table><tr><th>Stage</th><th>Came from</th><th>Result</th><th>Then</th><th>Report</th></tr>' +
+      run.passes
+        .map(pass => {
+          const verdict = pass.verdict === null ? '' : ' v-' + pass.verdict
+
+          return (
+            '<tr><td>' + esc(pass.stage) + '</td><td>' + esc(pass.from === '' ? '' : 'sent back by ' + pass.from) + '</td>' +
+            '<td class="' + verdict.trim() + '">' + passState(pass) + '</td><td>' + esc(pass.outcome) + '</td>' +
+            '<td>' + esc(pass.report.slice(0, 600)) + (pass.report.length > 600 ? '&hellip;' : '') + '</td></tr>'
+          )
+        })
+        .join('') +
+      '</table>'
+
 /** The whole page: its data is inline, and it loads itself again on a timer. */
 export const renderBoard = (data: BoardData): string => {
   const { run, design, focus, now } = data
@@ -229,31 +260,36 @@ export const renderBoard = (data: BoardData): string => {
   const tasks = run?.tasks ?? []
   const green = tasks.filter(task => task.verdict === 'green').length
   const open = run?.questions.filter(question => question.answer === null) ?? []
+  const back = returnOf(run)
 
   const header =
     '<header><h1>atelier' + (subject === '' ? '' : '<small>' + esc(subject) + '</small>') + '</h1>' +
     '<div class="sub">' +
     (run === null
       ? data.isEnabled ? 'Design under way with the lead; no run yet.' : 'atelier is off in this session.'
-      : 'Run <b>' + esc(run.id) + '</b> &middot; spec <b>' + esc(run.specPath) + '</b> &middot; <b>' + green + '/' + tasks.length + '</b> tasks green' +
+      : 'Run <b>' + esc(run.id) + '</b> &middot; spec <b>' + esc(run.specPath) + '</b> &middot; ' + (tasks.length === 0 ? 'no task: it builds nothing' : '<b>' + green + '/' + tasks.length + '</b> tasks green') +
         (run.tests === null ? '' : ' &middot; last tests ' + (run.tests.exitCode === 0 ? 'passed' : run.tests.exitCode === null ? 'did not finish' : 'failed (exit ' + run.tests.exitCode + ')') + ', ' + ago(now - run.tests.at) + ' ago') +
         (open.length === 0 ? '' : ' &middot; <b>' + open.length + ' question' + (open.length === 1 ? '' : 's') + ' waiting</b>')) +
     '</div>' +
-    '<div class="steps">' + stepsHtml(run) + '</div>' + barHtml(tasks) + '</header>'
+    '<div class="steps">' + stepsHtml(run, data.stages ?? DEFAULT_CONFIG.stages) + '</div>' +
+    (back === undefined ? '' : '<div class="back">&#8634; ' + esc(returnLine(back)) + '</div>') +
+    barHtml(tasks) + '</header>'
 
   const board =
     run === null
       ? '<div class="empty">The board fills in when the lead starts a run.</div>'
-      : '<div class="board">' +
-        COLUMNS.map(column => {
-          const cards = tasks.filter(task => columnOf(task) === column.id)
+      : tasks.length === 0
+        ? '<div class="empty">This run has no task: it started from the spec alone.</div>'
+        : '<div class="board">' +
+          COLUMNS.map(column => {
+            const cards = tasks.filter(task => columnOf(task) === column.id)
 
-          return (
-            '<div class="col"><h3><span>' + column.title + '</span><span>' + cards.length + '</span></h3>' +
-            cards.map(task => cardHtml(task, run)).join('') + '</div>'
-          )
-        }).join('') +
-        '</div>'
+            return (
+              '<div class="col"><h3><span>' + column.title + '</span><span>' + cards.length + '</span></h3>' +
+              cards.map(cardHtml).join('') + '</div>'
+            )
+          }).join('') +
+          '</div>'
 
   const questions =
     run === null || run.questions.length === 0
@@ -266,15 +302,6 @@ export const renderBoard = (data: BoardData): string => {
               '<div class="a">' + (question.answer === null ? 'Waiting for the lead, ' + ago(now - question.askedAt) + '.' : esc(question.answer)) + '</div></div>',
           )
           .join('')
-
-  const reviews =
-    run === null || run.reviews.length === 0
-      ? ''
-      : '<h2>Reviews</h2><table><tr><th>Reviewer</th><th>Status</th><th>Report</th></tr>' +
-        run.reviews
-          .map(review => '<tr><td>' + esc(review.label) + '</td><td>' + esc(review.status) + '</td><td>' + esc(review.text.slice(0, 600)) + (review.text.length > 600 ? '&hellip;' : '') + '</td></tr>')
-          .join('') +
-        '</table>'
 
   const log =
     run === null || run.log.length === 0
@@ -315,7 +342,7 @@ export const renderBoard = (data: BoardData): string => {
     changesHtml(data.changes, run, now) +
     (run !== null && run.workers.length > 0 ? '<h2>Agents</h2>' + workersHtml(run.workers, now) : '') +
     (design.length > 0 ? '<h2>Design</h2>' + workersHtml(design, now) : '') +
-    reviews + log +
+    passesHtml(run) + log +
     '</main><footer>Reloads every ' + data.refreshSeconds + ' s while the session writes it.</footer>' +
     '<script>' + script + '</script></body></html>\n'
   )
