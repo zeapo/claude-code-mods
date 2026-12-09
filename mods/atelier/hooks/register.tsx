@@ -1,9 +1,9 @@
 import { atom, read, update } from 'claude-code'
 import type { Hook, Register } from 'claude-code'
 
-import type { Focus, Review, Run, Side, Task, Verdict, Worker } from '../types'
-import { STEPS, ago, columnOf, renderBoard, stepOf } from './board'
-import { GLOBAL_TEMPLATE, portable, DEFAULT_CONFIG, agentName, parseConfig, teamsAt, template } from './config'
+import type { Focus, Pass, Phase, Run, SendsBack, Side, StageDef, Task, Worker } from '../types'
+import { ago, columnOf, renderBoard, returnLine, returnOf, stepOf, stepsOf } from './board'
+import { GLOBAL_TEMPLATE, portable, DEFAULT_CONFIG, agentName, commandsOf, leadTeamsOf, parseConfig, runStagesOf, taskTeamsOf, teamsAt, template, testCommandsOf, writes } from './config'
 import type { Angle, Config, Team } from './config'
 import { detect, isRead, isSkipped } from './detect'
 import { parseDiff } from './diff'
@@ -11,7 +11,7 @@ import type { Changes } from './diff'
 import type { Toolchain } from './detect'
 import { ownerOf, relativeTo } from './globs'
 import type { Zone } from './globs'
-import { leadBrief, leadReminder, orchestratorBrief, orchestratorPrompt, reviewerBrief, sortReview, teamPrompt, testersOf, workerBrief } from './prompts'
+import { backMessage, cutEnd, endMessage, inputOf, leadBrief, leadReminder, orchestratorBrief, orchestratorPrompt, partsOf, sortReport, stageBrief, teamPrompt, testersOf, whereOf, workerBrief } from './prompts'
 
 /** The engine interface, as every hook is handed it. */
 type Api = Parameters<Hook<'session.start'>>[0]
@@ -21,7 +21,10 @@ const CONFIG_PATH = DIR + '/atelier.yml'
 const RUNS = DIR + '/runs'
 const BOARD_PATH = RUNS + '/board.html'
 
-const STOPPED = 'The run was stopped by the person. End now with a short final report.'
+const STOPPED = 'The run was stopped. End now with a short final report.'
+const OVER = 'The run is over. End now with a short final report.'
+// How much of an agent's report the run keeps in its state.
+const REPORT_LIMIT = 20_000
 
 /** What a team's agent ended with, or that it did not report in time. */
 type Report = { status: 'completed' | 'failed' | 'stopped' | 'timeout'; text: string }
@@ -36,9 +39,10 @@ const focusAtom = atom({ plugin: 'atelier', key: 'focus' } as const, null as Foc
 const runAtom = atom({ plugin: 'atelier', key: 'run' } as const, null as Run | null)
 const designAtom = atom({ plugin: 'atelier', key: 'design' } as const, [] as Worker[])
 
-// What a tool call of the orchestrator waits on. They live in this copy of
+// What a tool call of an orchestrator waits on. They live in this copy of
 // the module: a reload of the mod mid-run loses them, and the call then
-// answers at its timeout.
+// answers at its timeout. The engine itself waits on nothing of the kind:
+// see advance.
 const reportWaiters = new Map<string, (report: Report) => void>()
 // The report each agent at work owes, for a second call that waits on the same agent.
 const awaited = new Map<string, Promise<Report>>()
@@ -49,6 +53,12 @@ const registered = new Map<string, () => Promise<void>>()
 const outbox: string[] = []
 // Messages that wake an agent of a run for another round.
 const wakeQueue: { agentId: string; text: string; settle: (isDelivered: boolean) => void }[] = []
+// The passes whose command this copy of the module started. A command the
+// state shows at work that is not here was started by a copy a reload
+// replaced, and its result went with that copy: it runs again.
+const launched = new Set<string>()
+// One step of the engine at a time: see advance.
+let isAdvancing = false
 
 let config: Config = DEFAULT_CONFIG
 let configProblems: string[] = []
@@ -58,7 +68,7 @@ let hasConfigFile = false
 let globalInUse: { name: string; path: string } | null = null
 // What the last scan of the project found: its config where it has no file.
 let detected: Toolchain[] = []
-let writes: Promise<void> = Promise.resolve()
+let publishing: Promise<void> = Promise.resolve()
 // What the run of changesOf changed since it started, as last read.
 let changes: Changes | null = null
 let changesOf = ''
@@ -67,6 +77,8 @@ let isDiffing = false
 const told = new Map<string, string>()
 let toldCount = 0
 let isIgnoreWritten = false
+// The workflow editor's server, while one runs: stop ends its loop, and so the server.
+let editor: { stop: () => void } | null = null
 
 const text = (value: unknown): string => (typeof value === 'string' ? value.trim() : '')
 
@@ -102,7 +114,8 @@ const briefInput = (input: unknown): Record<string, unknown> =>
       }
 
       if (key === 'items' && items.length > 0) {
-        return [key, clip(items.map(item => text(item?.team) + ' on ' + texts(item?.task_ids).join(', ') + ': ' + clip(text(item?.message), 80)).join('; '), 240)]
+        // A team that reads is woken with no task.
+        return [key, clip(items.map(item => text(item?.team) + (texts(item?.task_ids).length === 0 ? '' : ' on ' + texts(item?.task_ids).join(', ')) + ': ' + clip(text(item?.message), 80)).join('; '), 240)]
       }
 
       return [key, value]
@@ -281,58 +294,160 @@ const loadConfig = async ($: Api, isScanning = true): Promise<void> => {
   globalInUse = { name, path }
 }
 
+/** What the workflow editor's server said as it started: where it listens, or why it did not start. */
+type EditorStart = { url: string; problem?: undefined } | { problem: string; url?: undefined }
+
+/**
+ * Starts the workflow editor's server on its start document and reads it in
+ * the background for as long as it runs: leaving the loop kills the child.
+ * Resolves with the first thing it says of itself, or with why it said none.
+ */
+const startEditor = ($: Api, start: string): Promise<EditorStart> =>
+  new Promise(settle => {
+    let isSettled = false
+    const answer = (value: EditorStart): void => {
+      if (!isSettled) {
+        isSettled = true
+        settle(value)
+      }
+    }
+    const child = $.process.spawn({ argv: ['node', $.plugin.root + '/editor/server.mjs'], input: start })
+    const mine = {
+      stop: () => {
+        void child.return({ code: null, signal: 'SIGTERM' }).catch(() => undefined)
+      },
+    }
+
+    editor = mine
+    void (async () => {
+      let pending = ''
+
+      try {
+        for await (const piece of child) {
+          if (piece.stream !== 'stdout' || isSettled) {
+            continue
+          }
+
+          const lines = (pending + piece.text).split('\n')
+
+          pending = lines.pop() ?? ''
+
+          for (const line of lines) {
+            if (line.startsWith('ATELIER_EDITOR_ERROR')) {
+              answer({ problem: line.slice('ATELIER_EDITOR_ERROR'.length).trim() })
+            } else if (line.startsWith('ATELIER_EDITOR ')) {
+              answer({ url: line.slice('ATELIER_EDITOR '.length).trim() })
+            }
+          }
+        }
+
+        answer({ problem: 'it ended before it said where it listens' })
+      } catch (error) {
+        answer({ problem: 'node could not be started (' + (error instanceof Error ? error.message : String(error)).split('\n')[0] + ')' })
+      } finally {
+        if (editor === mine) {
+          editor = null
+        }
+      }
+    })()
+  })
+
+/** Ends the editor's server, if one runs. */
+const stopEditor = (): void => {
+  editor?.stop()
+  editor = null
+}
+
+/**
+ * Waits about ten seconds at most for the editor's first line, beside
+ * children that sleep, as held does; where there is no sleep to run, the
+ * plain wait, shorter, out of the hook's own time.
+ */
+const editorStarted = async ($: Api, starting: Promise<EditorStart>): Promise<EditorStart> => {
+  const got: { value: EditorStart | null } = { value: null }
+
+  void starting.then(value => {
+    got.value = value
+  })
+
+  for (let second = 0; second < 10 && got.value === null; second += 1) {
+    await Promise.race([starting, $.process.run(['sleep', '1'], { timeoutMs: 5_000 }).catch(() => $.clock.sleep(800))])
+  }
+
+  return got.value ?? { problem: 'it did not say where it listens within ten seconds' }
+}
+
 const settingsOf = (team: { model: string; effort: string; permissionMode: string }) => ({
   ...(team.model === '' ? {} : { model: team.model }),
   effort: team.effort,
   ...(team.permissionMode === '' ? {} : { permissionMode: team.permissionMode }),
 })
 
-// No agent of a team messages or spawns: a run's one link is the orchestrator.
+// No agent of a team messages or spawns: a stage's one link is its orchestrator.
 const NO_LINKS = ['SendMessage', 'Agent']
-// A design or review team reads, and changes no file.
+// A team that reads changes no file.
 const NO_WRITES = ['Edit', 'Write', 'NotebookEdit', ...NO_LINKS]
 
+/** The agent type of a stage's orchestrator: atelier:<this>. */
+const orchestratorName = (stage: StageDef): string => 'orchestrator-' + stage.name
+
 /**
- * Registers the orchestrator and one agent type per team that is on, from
+ * Registers the orchestrator of each stage that has one, with the stage's
+ * own model, effort, prompt and skills, and one agent type per team that is on, from
  * the config in force. A name registered again is replaced; the type of a
- * team the YAML no longer has is taken out.
+ * team or a stage the YAML no longer has is taken out.
  */
 const registerAgents = async ($: Api): Promise<void> => {
-  const kept = new Set<string>(['orchestrator'])
-  const orchestrator = await $.agent.register({
-    name: 'orchestrator',
-    description: 'Keeps the teams of an atelier run in step. Started by mcp__atelier__start only.',
-    prompt: orchestratorPrompt(config),
-    tools: [
-      'Read',
-      'Grep',
-      'Glob',
-      'mcp__atelier__dispatch',
-      'mcp__atelier__run_tests',
-      'mcp__atelier__mark',
-      'mcp__atelier__feedback',
-      'mcp__atelier__escalate',
-      'mcp__atelier__review',
-    ],
-    background: true,
-    ...settingsOf(config.orchestrator),
-  })
+  const kept = new Set<string>()
 
-  registered.set('orchestrator', orchestrator.dispose)
+  for (const stage of config.stages.filter(item => item.mode === 'orchestrated' && teamsAt(config, item.name).length > 0)) {
+    const name = orchestratorName(stage)
+    const made = await $.agent.register({
+      name,
+      description: 'Splits the ' + stage.name + ' stage of an atelier run among its teams. Started by the atelier only.',
+      prompt: orchestratorPrompt(config, stage),
+      tools: [
+        'Read',
+        'Grep',
+        'Glob',
+        'mcp__atelier__dispatch',
+        'mcp__atelier__feedback',
+        // A task has a verdict where the stage has teams that write it.
+        ...(teamsAt(config, stage.name).some(writes) ? ['mcp__atelier__mark'] : []),
+        'mcp__atelier__escalate',
+      ],
+      background: true,
+      ...settingsOf(stage.orchestrator ?? config.orchestrator),
+      ...((stage.orchestrator ?? config.orchestrator).skills.length === 0 ? {} : { skills: (stage.orchestrator ?? config.orchestrator).skills }),
+    })
+
+    kept.add(name)
+    registered.set(name, made.dispose)
+  }
 
   for (const team of config.teams.filter(item => item.max > 0)) {
+    const stage = config.stages.find(item => item.name === team.stage)
+
+    // A team whose stage is not in the pipeline is not in force, and no team works at a command.
+    if (stage === undefined || stage.mode === 'command') {
+      continue
+    }
+
+    const isLeads = stage.mode === 'lead'
     const made = await $.agent.register({
       name: agentName(team),
       description:
         team.description +
-        (team.stage === 'design'
-          ? ' Give it the spec\'s path' + (team.angles.length === 0 ? '' : ' and one angle') + '. Reads only; for the atelier design lead.'
-          : ' Started by the orchestrator of an atelier run only.'),
-      prompt: teamPrompt(team),
+        (isLeads
+          ? ' Give it the spec\'s path' + (team.angles.length === 0 ? '' : ' and one angle') + '. ' + (writes(team) ? 'For' : 'Reads only; for') + ' the atelier design lead.'
+          : ' Started by the atelier only, at the ' + stage.name + ' stage of a run.'),
+      prompt: teamPrompt(team, config),
       ...(team.tools.length === 0 ? {} : { tools: team.tools }),
-      disallowedTools: [...(team.stage === 'build' ? NO_LINKS : NO_WRITES), ...team.disallowedTools],
-      // The lead waits for a design agent; a run's agents work behind it.
-      ...(team.stage === 'design' ? {} : { background: true as const }),
+      disallowedTools: [...(writes(team) ? NO_LINKS : NO_WRITES), ...team.disallowedTools],
+      ...(team.skills.length === 0 ? {} : { skills: team.skills }),
+      ...(team.claudeMd ? {} : { omitClaudeMd: true as const }),
+      // The lead waits for an agent of its own stage; a run's agents work behind it.
+      ...(isLeads ? {} : { background: true as const }),
       ...settingsOf(team),
     })
 
@@ -363,6 +478,33 @@ const startAgent = (ask: SpawnAsk): Promise<Started> =>
     spawnQueue.push({ ask, settle })
   })
 
+/** Starts an agent now: called from the session's timer alone, where a spawn is the main conversation's own. */
+const spawnNow = async ($: Api, ask: SpawnAsk): Promise<Started> => {
+  try {
+    const started = await $.agent.spawn({ subagentType: ask.type, description: ask.description, prompt: ask.prompt })
+
+    if (started.deny !== undefined) {
+      return { deny: started.deny }
+    }
+
+    // An answer without the id: the list names the agent by its description, which is its own.
+    const agentId = started.agentId ?? (await $.agent.list().catch(() => [])).findLast(agent => agent.description === ask.description)?.id
+
+    return agentId === undefined ? { deny: 'the agent started, but the engine gave no id for it' } : { agentId }
+  } catch (error) {
+    return { deny: error instanceof Error ? error.message : String(error) }
+  }
+}
+
+/** Wakes an agent with a message now; whether it was delivered. */
+const wakeNow = async ($: Api, agentId: string, message: string): Promise<boolean> => {
+  try {
+    return (await $.session.send({ to: { agentId }, text: message })).isDelivered
+  } catch {
+    return false
+  }
+}
+
 /**
  * Starts and wakes the agents asked for and sends the lead its messages. It runs from
  * a timer set at the session's start and not from the tool call that asked:
@@ -377,32 +519,11 @@ const drain = async ($: Api): Promise<void> => {
   }
 
   for (let job = wakeQueue.shift(); job !== undefined; job = wakeQueue.shift()) {
-    const { agentId, text: message, settle } = job
-
-    try {
-      settle((await $.session.send({ to: { agentId }, text: message })).isDelivered)
-    } catch {
-      settle(false)
-    }
+    job.settle(await wakeNow($, job.agentId, job.text))
   }
 
   for (let job = spawnQueue.shift(); job !== undefined; job = spawnQueue.shift()) {
-    const { ask, settle } = job
-
-    try {
-      const started = await $.agent.spawn({ subagentType: ask.type, description: ask.description, prompt: ask.prompt })
-
-      if (started.deny !== undefined) {
-        settle({ deny: started.deny })
-      } else {
-        // An answer without the id: the list names the agent by its description, which is its own.
-        const agentId = started.agentId ?? (await $.agent.list().catch(() => [])).findLast(agent => agent.description === ask.description)?.id
-
-        settle(agentId === undefined ? { deny: 'the agent started, but the engine gave no id for it' } : { agentId })
-      }
-    } catch (error) {
-      settle({ deny: error instanceof Error ? error.message : String(error) })
-    }
+    job.settle(await spawnNow($, job.ask))
   }
 }
 
@@ -412,7 +533,7 @@ const drain = async ($: Api): Promise<void> => {
  * reloads meanwhile reads a whole page.
  */
 const publish = ($: Api): Promise<void> => {
-  writes = writes
+  publishing = publishing
     .then(async () => {
       // What the mod writes under runs/ is no part of the project's history.
       if (!isIgnoreWritten) {
@@ -443,6 +564,7 @@ const publish = ($: Api): Promise<void> => {
         isEnabled: await read($, enabledAtom),
         now: await $.clock.now(),
         refreshSeconds: config.boardRefreshSeconds,
+        stages: config.stages,
       })
 
       await $.fs.write(BOARD_PATH + '.tmp', html)
@@ -454,7 +576,7 @@ const publish = ($: Api): Promise<void> => {
     })
     .catch(() => undefined)
 
-  return writes
+  return publishing
 }
 
 const logged = (run: Run, at: number, line: string, detail?: string): Run => ({
@@ -519,7 +641,7 @@ const refreshChanges = async ($: Api, isWatching = false): Promise<void> => {
   const run = await read($, runAtom)
   const base = run?.base ?? null
 
-  if (run === null || base === null || isDiffing || (isWatching && run.phase !== 'build' && run.phase !== 'review')) {
+  if (run === null || base === null || isDiffing || (isWatching && run.phase !== 'running')) {
     return
   }
 
@@ -567,6 +689,598 @@ const withTasks = (run: Run, ids: readonly string[], change: (task: Task) => Tas
 
 const withSide = (run: Run, team: string, ids: readonly string[], side: Side): Run =>
   withTasks(run, ids, task => ({ ...task, sides: { ...task.sides, [team]: side } }))
+
+
+/** The agent a run records, as it starts: id is empty for one that did not. */
+const workerOf = (fields: { id: string; team: string; stage: string; label: string; pass: number; taskIds?: readonly string[]; why?: string }, at: number): Worker => ({
+  id: fields.id,
+  team: fields.team,
+  stage: fields.stage,
+  label: fields.label,
+  taskIds: [...(fields.taskIds ?? [])],
+  status: fields.id === '' ? 'failed' : 'running',
+  startedAt: at,
+  endedAt: fields.id === '' ? at : null,
+  runs: 1,
+  pass: fields.pass,
+  report: fields.id === '' ? 'did not start: ' + (fields.why ?? '') : '',
+})
+
+const withPass = (run: Run, id: number, change: (pass: Pass) => Pass): Run => ({
+  ...run,
+  passes: run.passes.map(pass => (pass.id === id ? change(pass) : pass)),
+})
+
+/** A pass the engine has moved on from, with what came of it. */
+const over = (run: Run, id: number, at: number, outcome: string): Run =>
+  withPass(run, id, pass => ({ ...pass, state: 'over', endedAt: pass.endedAt ?? at, outcome }))
+
+const passKey = (run: Run, pass: Pass): string => run.id + '/' + pass.id
+
+/** The stages the run goes through, in order: those after design with a team on, and the commands. */
+const orderOf = (run: Run): StageDef[] => runStagesOf(config, run.stages)
+
+/** The stage the run goes on to after the one named; undefined after the last. */
+const nextAfter = (run: Run, name: string): StageDef | undefined => {
+  const order = orderOf(run)
+  const at = order.findIndex(stage => stage.name === name)
+
+  return at === -1 ? undefined : order[at + 1]
+}
+
+/**
+ * The run entering a stage: a pass of its own, which the next step starts.
+ * from and sent: the stage whose return brought the run here, and what it sent.
+ */
+const entered = (run: Run, stage: string, at: number, from = '', sent = ''): Run =>
+  logged(
+    {
+      ...run,
+      stage,
+      passes: [
+        ...run.passes,
+        { id: run.passes.length + 1, stage, state: 'starting', verdict: null, startedAt: at, endedAt: null, from, sent, report: '', fix: '', decide: '', answer: '', outcome: '' },
+      ],
+    },
+    at,
+    from === '' ? stage + ' started' : stage + ' started again: ' + from + ' sent the run back',
+  )
+
+/** ", round 2" for the second time a stage works in the run: the labels of its agents stay apart. */
+const roundOf = (run: Run, pass: Pass): string => {
+  const round = run.passes.filter(item => item.stage === pass.stage && item.id <= pass.id).length
+
+  return round <= 1 ? '' : ', round ' + round
+}
+
+/** Adds a question for the design lead and resolves its id, the next free one even when two are asked at once. */
+const addQuestion = async ($: Api, fields: { text: string; about: 'escalate' | 'then' | 'decisions'; pass: number }, change: (run: Run) => Run = run => run): Promise<string> => {
+  const at = await $.clock.now()
+  const made = { id: '' }
+
+  await update($, runAtom, run => {
+    if (run === null) {
+      return run
+    }
+
+    made.id = 'q' + (run.questions.length + 1)
+
+    return change({ ...run, questions: [...run.questions, { id: made.id, text: fields.text, askedAt: at, answer: null, about: fields.about, pass: fields.pass }] })
+  })
+  void publish($)
+
+  return made.id
+}
+
+/**
+ * Moves the run on: each step reads it from the session's state and makes
+ * one move, until there is none to make. It runs from the session's timer,
+ * where what it starts is the main conversation's own (see drain), and it
+ * waits on nothing that lives in this module alone: a reload of the mod
+ * finds the run where the state left it, and the next tick goes on from
+ * there. One step at a time.
+ */
+const advance = async ($: Api): Promise<void> => {
+  if (isAdvancing) {
+    return
+  }
+
+  isAdvancing = true
+
+  try {
+    for (let count = 0; count < 50 && (await step($)); count += 1) {
+      // Each step reads the run again.
+    }
+  } catch {
+    // A step that failed is made again at the next tick.
+  } finally {
+    isAdvancing = false
+  }
+}
+
+/** One move of the run, if there is one to make; whether it made one. */
+const step = async ($: Api): Promise<boolean> => {
+  const run = await read($, runAtom)
+  const pass = run?.passes.at(-1)
+
+  if (run === null || run.phase !== 'running' || pass === undefined) {
+    return false
+  }
+
+  const stage = run.stages.find(item => item.name === pass.stage)
+
+  if (stage === undefined) {
+    await finish($, 'stopped', 'its pipeline has no stage ' + pass.stage)
+
+    return true
+  }
+
+  // A pass at work that this copy of the module did not start was started
+  // by one a reload replaced: what it waited on went with it.
+  if (pass.state === 'starting' || (pass.state === 'working' && !launched.has(passKey(run, pass)))) {
+    await launch($, run, pass, stage)
+
+    return true
+  }
+
+  if (pass.state === 'working' && stage.mode === 'parallel') {
+    return gather($, run, pass, stage)
+  }
+
+  if (pass.state === 'closed') {
+    await judge($, run, pass, stage)
+
+    return true
+  }
+
+  return false
+}
+
+/** Starts the work of a stage, as its mode says: its command, every team at once, or its orchestrator. */
+const launch = async ($: Api, run: Run, pass: Pass, stage: StageDef): Promise<void> => {
+  const at = await $.clock.now()
+
+  launched.add(passKey(run, pass))
+
+  if (stage.mode === 'command') {
+    const jobs = commandsOf(config, stage)
+
+    // Its start is the token of the command now at work: see runCommand.
+    await mutate($, (held, now) =>
+      logged(withPass(held, pass.id, item => ({ ...item, state: 'working', startedAt: at })), now, 'running: ' + (jobs.length === 0 ? 'nothing' : jobs.join(' ; '))),
+    )
+    // Not waited on: a suite may run for minutes, and the run is stopped meanwhile.
+    void runCommand($, run.id, pass.id, at, stage, jobs)
+
+    return
+  }
+
+  await mutate($, held => withPass(held, pass.id, item => ({ ...item, state: 'working' })))
+
+  if (stage.mode === 'parallel') {
+    await startParallel($, run, pass, stage)
+  } else if (stage.mode === 'orchestrated') {
+    await startOrchestrator($, run, pass, stage)
+  } else {
+    await mutate($, (held, now) =>
+      withPass(held, pass.id, item => ({ ...item, state: 'closed', verdict: 'stop', endedAt: now, outcome: 'is the design lead\'s, which a run does not go back to' })),
+    )
+  }
+}
+
+/** Whether a command stage runs the project's tests, which settle every task when they pass. */
+const isSuite = (stage: StageDef): boolean => stage.run === '' || (stage.isBuiltin && stage.name === 'tests')
+
+/**
+ * Runs the commands of a command stage one after the other (two suites at
+ * once may fight over a build folder or a port) and closes its pass: it
+ * passes when each exits 0. token is the pass's start as the command began:
+ * a result that comes once the pass was started again (after a reload) or
+ * is over is dropped.
+ */
+const runCommand = async ($: Api, runId: string, passId: number, token: number, stage: StageDef, jobs: readonly string[]): Promise<void> => {
+  const ran: { command: string; exitCode: number | null; output: string }[] = []
+
+  for (const command of jobs) {
+    try {
+      const done = await $.process.run(['sh', '-c', command], { timeoutMs: config.test.timeoutSeconds * 1000 })
+
+      ran.push({ command, exitCode: done.exitCode, output: [done.stdout, done.stderr].filter(part => part.trim() !== '').join('\n') })
+    } catch (error) {
+      ran.push({ command, exitCode: null, output: 'The command did not finish within ' + config.test.timeoutSeconds + ' s, or could not start: ' + (error instanceof Error ? error.message : String(error)) })
+    }
+  }
+
+  const failed = ran.find(one => one.exitCode !== 0)
+  const exitCode = failed === undefined ? 0 : failed.exitCode
+  const isPassed = jobs.length > 0 && failed === undefined
+  const output = ran.map(one => '$ ' + one.command + '\n' + (one.output.trim() === '' ? '(no output)' : one.output.trim()) + '\n[exit ' + (one.exitCode ?? 'none') + ']').join('\n\n')
+  const ending = jobs.length === 0 ? 'had nothing to run' : isPassed ? 'passed' : exitCode === null ? 'did not finish' : 'failed (exit ' + exitCode + ')'
+  const said = jobs.length === 0 ? undefined : await tell($, runId, stage.name + '-output', [['Output', output]])
+
+  await mutate($, (run, at) => {
+    const pass = run.passes.find(item => item.id === passId)
+
+    if (run.id !== runId || run.phase !== 'running' || pass === undefined || pass.state !== 'working' || pass.startedAt !== token) {
+      return run
+    }
+
+    return logged(
+      {
+        ...withPass(run, passId, item => ({
+          ...item,
+          state: 'closed',
+          verdict: jobs.length === 0 ? 'stop' : isPassed ? 'pass' : 'fail',
+          endedAt: at,
+          report: cutEnd(output, REPORT_LIMIT),
+          fix: isPassed ? '' : cutEnd(output, REPORT_LIMIT),
+          outcome: ending,
+        })),
+        // What fails is the orchestrator's to sort, task by task, once the run is back with it.
+        tasks: isPassed && isSuite(stage) ? run.tasks.map(task => ({ ...task, verdict: 'green' })) : run.tasks,
+        tests: jobs.length === 0 ? run.tests : { at, command: ran.map(one => one.command).join(' ; '), exitCode },
+      },
+      at,
+      stage.name + ' ' + ending,
+      said,
+    )
+  })
+}
+
+type Plan = { team: Team; angle: Angle | null; label: string }
+
+/** The agents of a stage with no orchestrator: one per angle of each team that is on, or its most where it has none. */
+const plansOf = (run: Run, pass: Pass, stage: StageDef): Plan[] => {
+  const round = roundOf(run, pass)
+
+  return teamsAt(config, stage.name).flatMap((team): Plan[] =>
+    team.angles.length > 0
+      ? team.angles.slice(0, team.max).map(angle => ({ team, angle, label: team.name + ':' + angle.name + round }))
+      : Array.from({ length: team.max }, (_, index) => ({ team, angle: null, label: team.name + '-' + (index + 1) + round })),
+  )
+}
+
+/**
+ * Starts every agent of a stage with no orchestrator, each on the same
+ * input, and records each as it starts. One the run already records for
+ * this pass (started before a reload of the mod) is not started again.
+ */
+const startParallel = async ($: Api, run: Run, pass: Pass, stage: StageDef): Promise<void> => {
+  const spec = await readSpec($, run)
+  const input = inputOf(run, pass)
+
+  for (const plan of plansOf(run, pass, stage).filter(item => !run.workers.some(worker => worker.pass === pass.id && worker.label === item.label))) {
+    const prompt = stageBrief(run, spec, stage, plan.angle, input)
+    const started = await spawnNow($, { type: 'atelier:' + agentName(plan.team), description: 'atelier ' + plan.label + ' (' + run.id + ')', prompt })
+    const given = await tell($, run.id, plan.label, [['Instructions', teamPrompt(plan.team, config)], ['Message', prompt]])
+
+    await mutate($, (held, at) =>
+      logged(
+        { ...held, workers: [...held.workers, workerOf({ id: started.agentId ?? '', team: plan.team.name, stage: stage.name, label: plan.label, pass: pass.id, why: started.deny }, at)] },
+        at,
+        plan.label + (started.agentId === undefined ? ' did not start: ' + started.deny : ' started'),
+        given,
+      ),
+    )
+  }
+
+  // A stage none of whose teams is on any more (the config was read again) has nobody to wait on.
+  if (!(await read($, runAtom))?.workers.some(worker => worker.pass === pass.id)) {
+    await mutate($, (held, at) =>
+      withPass(held, pass.id, item => (item.state === 'working' ? { ...item, state: 'closed', verdict: 'stop', endedAt: at, outcome: 'has no team on' } : item)),
+    )
+  }
+}
+
+/**
+ * Starts the orchestrator of a stage, or wakes the one it had. When a later
+ * stage sends the run back here, the orchestrator that worked this stage is
+ * woken with what came back: its context holds the tasks, which agent holds
+ * which and what each reported, which a new one would have to learn again.
+ * A new one starts when there was none, or when the old one cannot be woken.
+ */
+const startOrchestrator = async ($: Api, run: Run, pass: Pass, stage: StageDef): Promise<void> => {
+  // Recorded for this pass already: started before a reload of the mod.
+  if (run.workers.some(worker => worker.team === 'orchestrator' && worker.pass === pass.id)) {
+    return
+  }
+
+  const label = stage.name + ' orchestrator'
+  const earlier = pass.from === '' ? undefined : run.workers.findLast(worker => worker.team === 'orchestrator' && worker.stage === stage.name && worker.id !== '')
+
+  if (earlier !== undefined) {
+    const message = backMessage(run, pass)
+
+    if (await wakeNow($, earlier.id, message)) {
+      const given = await tell($, run.id, label, [['Message', message]])
+
+      await mutate($, (held, at) =>
+        logged(
+          {
+            ...held,
+            workers: held.workers.map(worker =>
+              worker.id === earlier.id ? { ...worker, status: 'running', endedAt: null, runs: worker.runs + 1, pass: pass.id } : worker,
+            ),
+          },
+          at,
+          label + ' woken with what ' + pass.from + ' sent back',
+          given,
+        ),
+      )
+
+      return
+    }
+  }
+
+  const spec = await readSpec($, run)
+  const prompt = orchestratorBrief(run, stage, spec, inputOf(run, pass), config)
+  const started = await spawnNow($, { type: 'atelier:' + orchestratorName(stage), description: 'atelier ' + label + ' (' + run.id + ')', prompt })
+  const agentId = started.agentId
+  const given = agentId === undefined ? undefined : await tell($, run.id, label, [['Instructions', orchestratorPrompt(config, stage)], ['Message', prompt]])
+
+  await mutate($, (held, at) => {
+    const recorded = { ...held, workers: [...held.workers, workerOf({ id: agentId ?? '', team: 'orchestrator', stage: stage.name, label, pass: pass.id, why: started.deny }, at)] }
+
+    return agentId === undefined
+      ? logged(
+          withPass(recorded, pass.id, item => (item.state === 'working' ? { ...item, state: 'closed', verdict: 'stop', endedAt: at, outcome: 'could not start its orchestrator: ' + started.deny } : item)),
+          at,
+          label + ' did not start: ' + started.deny,
+        )
+      : logged(recorded, at, label + ' started' + (earlier === undefined ? '' : ' (the one before could not be woken)'), given)
+  })
+}
+
+/** One agent's part of a stage's report, under its label. */
+const partOf = (worker: Worker, report: string): string =>
+  '### ' + worker.label +
+  (worker.status === 'done' ? '' : ' (' + (worker.id === '' ? 'did not start' : worker.report === '' ? 'no report' : worker.status) + ')') +
+  '\n\n' + (report !== '' ? report : worker.status === 'done' ? '(nothing beyond what it sorted)' : '(no report)')
+
+/**
+ * Watches the agents of a stage with no orchestrator: one past the time a
+ * team waits is given up on, and once none is at work the stage's reports
+ * are sorted and its pass closed. Says whether it moved anything.
+ */
+const gather = async ($: Api, run: Run, pass: Pass, stage: StageDef): Promise<boolean> => {
+  const workers = run.workers.filter(worker => worker.pass === pass.id)
+  const now = await $.clock.now()
+  const late = workers.filter(worker => worker.status === 'running' && now - worker.startedAt > config.agentTimeoutMinutes * 60_000).map(worker => worker.id)
+
+  if (late.length > 0) {
+    await mutate($, (held, at) =>
+      logged(
+        { ...held, workers: held.workers.map(worker => (late.includes(worker.id) && worker.status === 'running' ? { ...worker, status: 'failed', endedAt: at } : worker)) },
+        at,
+        workers.filter(worker => late.includes(worker.id)).map(worker => worker.label).join(', ') + ': no report after ' + config.agentTimeoutMinutes + ' minutes',
+      ),
+    )
+
+    return true
+  }
+
+  if (workers.length === 0 || workers.some(worker => worker.status === 'running')) {
+    return false
+  }
+
+  const done = workers.filter(worker => worker.status === 'done')
+  const parts = workers.map(worker => ({ worker, ...(worker.status === 'done' ? partsOf(stage, worker.report) : { report: worker.report, fix: '', decide: '' }) }))
+  const under = (key: 'fix' | 'decide'): string =>
+    parts.filter(part => part[key] !== '').map(part => '### ' + part.worker.label + '\n\n' + part[key]).join('\n\n')
+  const fix = under('fix')
+  const decide = under('decide')
+  const verdict = done.length === 0 ? 'stop' : stage.sendsBack !== null && fix !== '' ? 'fail' : 'pass'
+
+  await mutate($, (held, at) =>
+    logged(
+      withPass(held, pass.id, item =>
+        item.state === 'working'
+          ? {
+              ...item,
+              state: 'closed',
+              verdict,
+              endedAt: at,
+              report: cutEnd(parts.map(part => partOf(part.worker, part.report)).join('\n\n'), REPORT_LIMIT),
+              fix: cutEnd(fix, REPORT_LIMIT),
+              decide: cutEnd(decide, REPORT_LIMIT),
+              outcome: verdict === 'stop' ? 'got no report from its agents' : verdict === 'fail' ? 'found what is to fix' : 'passed',
+            }
+          : item,
+      ),
+      at,
+      stage.name + ': ' + done.length + ' of ' + plural(workers.length, 'report') + ' in' + (verdict === 'fail' ? ', with what is to fix' : ''),
+    ),
+  )
+
+  return true
+}
+
+/** The first word of an answer to a question on a stage's returns, as the engine reads it. */
+const choiceOf = (answer: string | null | undefined): string => (answer ?? '').trim().split(/\s+/)[0]?.toLowerCase().replace(/[^a-z]/g, '') ?? ''
+
+/**
+ * Acts on the verdict of a stage: the run goes on to the next stage, goes
+ * back to the one this stage sends back to, waits on the design lead, or
+ * ends.
+ */
+const judge = async ($: Api, run: Run, pass: Pass, stage: StageDef): Promise<void> => {
+  if (pass.verdict !== 'pass' && pass.verdict !== 'fail') {
+    await finish($, 'stopped', stage.name + ' ' + (pass.outcome === '' ? 'could not go on' : pass.outcome))
+
+    return
+  }
+
+  // What takes the person's decision now: the run waits on the lead's answer.
+  if (stage.decisions === 'now' && pass.decide !== '' && pass.answer === '') {
+    await ask($, run, pass, 'decisions')
+
+    return
+  }
+
+  if (pass.verdict === 'pass') {
+    await moveOn($, pass, 'passed')
+
+    return
+  }
+
+  const back = stage.sendsBack
+
+  if (back === null) {
+    await finish($, 'stopped', stage.name + ' ' + (pass.outcome === '' ? 'failed' : pass.outcome) + ', and nothing in the run can fix it: it sends nothing back')
+
+    return
+  }
+
+  if (!orderOf(run).some(item => item.name === back.to)) {
+    await finish($, 'stopped', stage.name + ' sends back to ' + back.to + ', which this run does not go through')
+
+    return
+  }
+
+  const used = run.returns[stage.name] ?? 0
+  const allowed = back.rounds + (run.granted[stage.name] ?? 0)
+
+  if (used < allowed) {
+    await sendBack($, pass, back, allowed)
+
+    return
+  }
+
+  const choice = back.then === 'ask' ? choiceOf(run.questions.findLast(question => question.pass === pass.id && question.about === 'then')?.answer) : back.then
+
+  if (choice === 'continue') {
+    await moveOn($, pass, 'still found what is to fix with its ' + plural(used, 'return') + ' to ' + back.to + ' used; the run went on')
+  } else if (choice === 'stop') {
+    await finish($, 'stopped', stage.name + ' still ' + (stage.mode === 'command' ? 'fails' : 'finds what is to fix') + ' after ' + plural(used, 'return') + ' to ' + back.to)
+  } else {
+    await ask($, run, pass, 'then')
+  }
+}
+
+/** The run goes on past a stage: to the next one, or to its end after the last. */
+const moveOn = async ($: Api, pass: Pass, outcome: string): Promise<void> => {
+  const run = await read($, runAtom)
+  const next = run === null ? undefined : nextAfter(run, pass.stage)
+
+  await mutate($, (held, at) => {
+    if (held.phase !== 'running') {
+      return held
+    }
+
+    // The returns this stage sent are over once it is past.
+    const past = { ...over(held, pass.id, at, outcome), returning: held.returning.filter(item => item.from !== pass.stage) }
+
+    return next === undefined ? past : entered(past, next.name, at)
+  })
+
+  if (next === undefined) {
+    await finish($, 'done', '')
+  }
+}
+
+/** A stage sends the run back to an earlier one, with what it found to fix and what the person decided. */
+const sendBack = async ($: Api, pass: Pass, back: SendsBack, allowed: number): Promise<void> => {
+  await mutate($, (held, at) => {
+    if (held.phase !== 'running') {
+      return held
+    }
+
+    const round = (held.returns[pass.stage] ?? 0) + 1
+    const sent = pass.fix + (pass.answer === '' ? '' : '\n\nThe person decided: ' + pass.answer)
+    const marked = {
+      ...over(held, pass.id, at, 'sent back to ' + back.to + ', round ' + round + ' of ' + allowed),
+      returns: { ...held.returns, [pass.stage]: round },
+      returning: [...held.returning.filter(item => item.from !== pass.stage), { from: pass.stage, to: back.to, round, rounds: allowed }],
+    }
+
+    return entered(marked, back.to, at, pass.stage, sent)
+  })
+}
+
+/**
+ * Asks the design lead what a stage cannot settle alone: whether to retry,
+ * continue or stop once its returns are used (then), or the person's
+ * decisions it keeps until they are taken (decisions). The run waits on the
+ * answer, which mcp__atelier__answer brings.
+ */
+const ask = async ($: Api, run: Run, pass: Pass, about: 'then' | 'decisions'): Promise<void> => {
+  const stage = run.stages.find(item => item.name === pass.stage)
+  const back = stage?.sendsBack ?? null
+  const used = run.returns[pass.stage] ?? 0
+  const text =
+    about === 'then'
+      ? pass.stage + ' still ' + (stage?.mode === 'command' ? 'fails' : 'finds what is to fix') + ', with the ' + plural(used, 'return') + ' to ' + (back?.to ?? 'an earlier stage') + ' it has used. What it found:\n\n' + cutEnd(pass.fix, 6_000)
+      : pass.stage + ' keeps what takes the person\'s decision, and the run waits on it:\n\n' + cutEnd(pass.decide, 6_000)
+  const id = await addQuestion($, { text, about, pass: pass.id }, held => withPass(held, pass.id, item => ({ ...item, state: 'asking' })))
+  const message =
+    'Run ' + run.id + ' waits on your answer to ' + id + '. ' + text + '\n\n' +
+    (about === 'then'
+      ? 'Answer retry (' + pass.stage + ' sends it back to ' + (back?.to ?? 'the earlier stage') + ' once more), continue (the run goes on past ' + pass.stage + ', and what is left reaches you in its last message) or stop (the run ends here). Ask the person unless they already said, then call mcp__atelier__answer with question_id "' + id + '" and an answer that starts with that word; what follows it goes to the teams with a retry.'
+      : 'Ask the person, then call mcp__atelier__answer with question_id "' + id + '" and their decisions: they go on with the run, to the stages after ' + pass.stage + (back === null ? '' : ' and back to ' + back.to + ' with what is to fix') + '.')
+  const given = await tell($, run.id, id, [['Message to the design lead', message]])
+
+  await mutate($, (held, at) => logged(held, at, id + ' asked: ' + text.slice(0, 120), given))
+  outbox.push(message)
+}
+
+/**
+ * Ends the run, once: every pass is over, its last message goes to the
+ * design lead and into report.md, and every call of an orchestrator that
+ * waits is freed. why says why it stopped; empty when it is done.
+ */
+const finish = async ($: Api, phase: 'done' | 'stopped', why: string): Promise<void> => {
+  const at = await $.clock.now()
+  const seen: { run: Run | null } = { run: null }
+
+  await update($, runAtom, run => {
+    if (run === null || run.phase !== 'running') {
+      return run
+    }
+
+    seen.run = logged(
+      {
+        ...run,
+        phase,
+        passes: run.passes.map(pass => (pass.state === 'over' ? pass : { ...pass, state: 'over', endedAt: pass.endedAt ?? at })),
+        returning: [],
+        // A question nobody answered is moot once the run is over.
+        questions: run.questions.map(question => (question.answer === null ? { ...question, answer: '(the run ended first)' } : question)),
+      },
+      at,
+      phase === 'done' ? 'run done' : 'run stopped: ' + why,
+    )
+
+    return seen.run
+  })
+
+  const run = seen.run
+
+  if (run === null) {
+    return
+  }
+
+  const path = RUNS + '/' + run.id + '/report.md'
+  const message = endMessage(run, why, path)
+
+  await $.fs.write(path, '# Run ' + run.id + '\n\n' + message + '\n').catch(() => undefined)
+  const given = await tell($, run.id, 'last message', [['Message to the design lead', message]])
+
+  await mutate($, (held, now) => logged(held, now, 'last message sent to the design lead', given))
+  outbox.push(message)
+
+  // Every call of an orchestrator that waits ends: it reads the stop.
+  for (const [id, resolve] of [...reportWaiters]) {
+    reportWaiters.delete(id)
+    resolve({ status: 'stopped', text: '' })
+  }
+
+  for (const [id, resolve] of [...answerWaiters]) {
+    answerWaiters.delete(id)
+    resolve(phase === 'stopped' ? STOPPED : OVER)
+  }
+
+  void refreshChanges($).catch(() => undefined)
+}
 
 /** Resolves with the agent's next report, or with a timeout once the team's wait is over. */
 const waitReport = ($: Api, agentId: string): Promise<Report> => {
@@ -625,70 +1339,33 @@ const held = async <T,>($: Api, waiting: Promise<T>): Promise<T> => {
   return settled
 }
 
+
 const sideAfter = (report: Report): Side => (report.status === 'completed' ? 'reported' : 'failed')
 
 const reportBlock = (label: string, taskIds: readonly string[], report: Report): string =>
-  '### ' + label + ' (' + taskIds.join(', ') + '): ' +
+  '### ' + label + (taskIds.length === 0 ? '' : ' (' + taskIds.join(', ') + ')') + ': ' +
   (report.status === 'timeout' ? 'no report after ' + config.agentTimeoutMinutes + ' minutes' : report.status) +
   (report.text === '' ? '' : '\n' + tail(report.text, 8000))
 
-/** What each build team owns in this run: its globs and the files its tasks name. */
+/** What each team that writes owns in this run: its globs and the files its tasks name. */
 const zonesOf = (run: Run): Zone[] =>
-  teamsAt(config, 'build').map(team => ({
-    team: team.name,
-    globs: [...team.paths, ...run.tasks.flatMap(task => task.paths[team.name] ?? [])],
-  }))
-
-const shellQuote = (value: string): string => "'" + value.replace(/'/g, "'\\''") + "'"
-
-type TestJob = { command: string }
-
-/** Every command that runs tests here: the project's, then each build team's own. */
-const suite = (): TestJob[] => [
-  ...(config.test.command === '' ? [] : [{ command: config.test.command }]),
-  ...teamsAt(config, 'build').filter(team => team.test.command !== '').map(team => ({ command: team.test.command })),
-]
-
-/**
- * The commands that run one task's tests alone: the project's and those of
- * the task's teams, each on the task's files where it has a form for that.
- * None where the project's command has no such form: the whole suite it is.
- */
-const testsOf = (task: Task): TestJob[] | null => {
-  const within = (form: string, files: readonly string[]): string => form.replaceAll('{paths}', files.map(shellQuote).join(' '))
-  const files = task.paths.testers ?? []
-  const jobs: TestJob[] = []
-
-  if (config.test.command !== '') {
-    if (config.test.taskCommand === '' || files.length === 0) {
-      return null
-    }
-
-    jobs.push({ command: within(config.test.taskCommand, files) })
-  }
-
-  for (const team of teamsAt(config, 'build').filter(item => item.test.command !== '' && item.name in task.sides)) {
-    const own = task.paths[team.name] ?? []
-
-    jobs.push({ command: team.test.taskCommand !== '' && own.length > 0 ? within(team.test.taskCommand, own) : team.test.command })
-  }
-
-  return jobs.length === 0 ? null : jobs
-}
+  orderOf(run)
+    .flatMap(stage => teamsAt(config, stage.name).filter(writes))
+    .map(team => ({
+      team: team.name,
+      globs: [...team.paths, ...run.tasks.flatMap(task => task.paths[team.name] ?? [])],
+    }))
 
 type TaskInput = { tasks: Task[] } | { problem: string }
 
 /**
  * The tasks of a start call, checked: each needs a title and a contract, its
- * id is its own, and its paths name build teams of the project. A built-in
- * team takes part in every task, a team of the project's in those that name it.
+ * id is its own, and its paths name teams of the project that take tasks
+ * (those that write at a stage with an orchestrator). A built-in team takes
+ * part in every task, a team of the project's in those that name it.
  */
 const tasksOf = (value: unknown): TaskInput => {
-  const build = teamsAt(config, 'build')
-
-  if (build.length === 0) {
-    return { problem: 'This project has no build team that is on (' + CONFIG_PATH + ').' }
-  }
+  const takers = taskTeamsOf(config)
 
   if (!Array.isArray(value) || value.length === 0) {
     return { problem: 'tasks must be a list of at least one task.' }
@@ -712,17 +1389,17 @@ const tasksOf = (value: unknown): TaskInput => {
     }
 
     for (const [name, files] of Object.entries(typeof fields.paths === 'object' && fields.paths !== null ? fields.paths : {})) {
-      if (!build.some(team => team.name === name)) {
-        return { problem: 'Task ' + id + ' gives paths to "' + name + '", which is no build team of this project. The build teams: ' + build.map(team => team.name).join(', ') + '.' }
+      if (!takers.some(team => team.name === name)) {
+        return { problem: 'Task ' + id + ' gives paths to "' + name + '", which is no team of this project that takes tasks. Those that do: ' + takers.map(team => team.name).join(', ') + '.' }
       }
 
       paths[name] = texts(files)
     }
 
     // Where each toolchain has its testers, a task says which write its tests.
-    const testers = testersOf(build)
+    const testers = testersOf(takers)
 
-    if (testers.length > 0 && !build.some(team => team.name === 'testers') && !testers.some(team => paths[team.name] !== undefined)) {
+    if (testers.length > 0 && !takers.some(team => team.name === 'testers') && !testers.some(team => paths[team.name] !== undefined)) {
       return { problem: 'Task ' + id + ' names no tester team: give it the test files of the one whose toolchain it touches, among ' + testers.map(team => team.name).join(', ') + '.' }
     }
 
@@ -731,7 +1408,7 @@ const tasksOf = (value: unknown): TaskInput => {
       title,
       contract,
       paths,
-      sides: Object.fromEntries(build.filter(team => team.isBuiltin || paths[team.name] !== undefined).map(team => [team.name, 'pending' as Side])),
+      sides: Object.fromEntries(takers.filter(team => team.isBuiltin || paths[team.name] !== undefined).map(team => [team.name, 'pending' as Side])),
       verdict: 'untested',
       rounds: 0,
       note: '',
@@ -766,7 +1443,23 @@ const configLines = (withHint: boolean): string[] => [
 ]
 
 const testsLine = (): string =>
-  'Tests: ' + (suite().length === 0 ? 'no command known (test.command in ' + CONFIG_PATH + ')' : suite().map(job => job.command).join(' ; '))
+  'Tests: ' + (testCommandsOf(config).length === 0 ? 'no command known (test.command in ' + CONFIG_PATH + ')' : testCommandsOf(config).join(' ; '))
+
+/** A stage as the status names it: who works in it, what it sends back and what it keeps. */
+const stageWords = (stage: StageDef): string => {
+  const back = stage.sendsBack
+
+  return (
+    stage.name + ' (' +
+    { lead: 'the design lead', orchestrated: 'an orchestrator', parallel: 'its teams at once', command: 'a command' }[stage.mode] +
+    (back === null ? '' : ', back to ' + back.to + ' ' + (back.rounds === 1 ? 'once' : back.rounds + ' times') + ', then ' + back.then) +
+    (stage.decisions === null ? '' : ', decisions ' + (stage.decisions === 'now' ? 'at once' : 'at the end')) +
+    ')'
+  )
+}
+
+/** Whether a team's stage is in the pipeline, as one its agents work at. */
+const isInForce = (team: Team): boolean => team.max > 0 && config.stages.some(stage => stage.name === team.stage && stage.mode !== 'command')
 
 /**
  * What a command that read the config again answers with: the config in
@@ -774,15 +1467,20 @@ const testsLine = (): string =>
  */
 const configBrief = (): string => [...configLines(false), testsLine()].join('\n')
 
+/** What came of one time a stage worked, in a few words. */
+const passWords = (pass: Pass): string =>
+  pass.stage + ' ' + (pass.state === 'over' || pass.state === 'closed' ? (pass.outcome !== '' ? pass.outcome : pass.verdict === null ? 'cut short' : pass.verdict) : pass.state === 'asking' ? 'waiting on an answer' : 'at work')
+
 const statusText = (isEnabled: boolean, focus: Focus | null, run: Run | null, design: readonly Worker[], now: number): string => {
   const lines = [
     isEnabled ? IS_ON : 'atelier is off. /atelier on turns it on for this session.',
     'Subject: ' + (focus === null ? 'none set' : subjectOf(focus)),
     ...configLines(true),
     testsLine(),
+    'Stages: ' + config.stages.map(stageWords).join(', '),
     'Teams: ' +
       config.teams
-        .map(team => team.name + ' (' + team.stage + ', ' + (team.max === 0 ? 'off' : team.min + '-' + team.max) + (team.model === '' ? '' : ', ' + team.model) + ', ' + team.effort + ')')
+        .map(team => team.name + ' (' + team.stage + ', ' + (!isInForce(team) ? 'off' : team.min + '-' + team.max + (writes(team) ? ', writes' : ', reads')) + (team.model === '' ? '' : ', ' + team.model) + ', ' + team.effort + ')')
         .join('; '),
   ]
   const reading = design.filter(agent => agent.status === 'running').length
@@ -798,12 +1496,13 @@ const statusText = (isEnabled: boolean, focus: Focus | null, run: Run | null, de
   }
 
   lines.push(
-    'Run ' + run.id + ' (' + run.specPath + '): ' + run.phase + ', started ' + ago(now - run.startedAt) + ' ago.',
+    'Run ' + run.id + ' (' + run.specPath + '): ' + (run.phase === 'running' ? 'at ' : '') + whereOf(run) + ', started ' + ago(now - run.startedAt) + ' ago.',
+    ...(run.passes.length === 0 ? [] : ['  So far: ' + run.passes.map(passWords).join('; ') + '.']),
     ...run.tasks.map(
       task =>
         '  ' + task.id + ' ' + task.title + ': ' + columnOf(task) + ' (' +
         Object.entries(task.sides).map(([team, side]) => team + ' ' + side).join(', ') + ', ' + task.verdict +
-        (task.rounds > 0 ? ', round ' + task.rounds + '/' + Math.max(run.maxRounds, task.rounds) : '') + ')' + (task.note === '' ? '' : ' - ' + task.note),
+        (task.rounds > 0 ? ', ' + plural(task.rounds, 'round') + ' of feedback' : '') + ')' + (task.note === '' ? '' : ' - ' + task.note),
     ),
   )
 
@@ -825,27 +1524,40 @@ const statusText = (isEnabled: boolean, focus: Focus | null, run: Run | null, de
 }
 
 const USAGE = [
-  'Usage: /atelier on | off | status | board | focus [#ref] [title] | init | use [name] | save [name] | reload | stop',
+  'Usage: /atelier on | off | status | board | focus [#ref] [title] | init | edit | use [name] | save [name] | reload | stop',
   '  on      the main loop becomes the design lead for this session',
   '  board   opens the run\'s board in the browser',
   '  focus   sets what the band shows as the subject; alone, clears it',
   '  init    writes ' + CONFIG_PATH + ' from the toolchains found in the project; init force writes it again',
+  '  edit    opens the workflow editor in the browser: the configs, and the run as a graph',
   '  use     lists your global configs; use <name> makes one the config of this repository, in every worktree that has no file of its own',
   '  save    save <name> keeps this project\'s config as a global one and uses it for this repository; with no project file, writes a starter',
   '  reload  reads the config again',
-  '  stop    stops the run: the orchestrator is told at its next tool call',
+  '  stop    stops the run: its last message reaches the design lead, and an orchestrator at work ends at its next tool call',
 ].join('\n')
 
-/** The run, when the caller is its orchestrator and it was not stopped; else why not. */
-const runOf = async ($: Api, agentId: string | undefined): Promise<Run | string> => {
-  const run = await read($, runAtom)
-  const caller = run?.workers.find(worker => worker.id === agentId)
+/** Where the orchestrator that calls one of its tools works: its run, the pass under way and its stage. */
+type Seat = { run: Run; pass: Pass; stage: StageDef }
 
-  if (run === null || agentId === undefined || caller?.stage !== 'orchestrator') {
-    return 'Only the orchestrator of a run calls this tool.'
+/** The orchestrator's seat, while its stage is the one at work; else why it may not act. */
+const seatOf = async ($: Api, agentId: string | undefined): Promise<Seat | string> => {
+  const run = await read($, runAtom)
+  const caller = run?.workers.find(worker => worker.id === agentId && worker.team === 'orchestrator')
+
+  if (run === null || agentId === undefined || caller === undefined) {
+    return 'Only the orchestrator of a stage of a run calls this tool.'
   }
 
-  return run.phase === 'stopped' ? STOPPED : run
+  if (run.phase !== 'running') {
+    return run.phase === 'stopped' ? STOPPED : OVER
+  }
+
+  const pass = run.passes.at(-1)
+  const stage = run.stages.find(item => item.name === pass?.stage)
+
+  return pass === undefined || stage === undefined || pass.id !== caller.pass || pass.state !== 'working'
+    ? 'Your stage is over: the run has moved on. End now with a short final report.'
+    : { run, pass, stage }
 }
 
 const readSpec = async ($: Api, run: Run): Promise<string> => {
@@ -856,33 +1568,34 @@ const readSpec = async ($: Api, run: Run): Promise<string> => {
   }
 }
 
-/** Starts one agent of a build team on its tasks and waits for its report. */
-const runWorker = async ($: Api, run: Run, team: Team, label: string, tasks: readonly Task[], prompt: string): Promise<string> => {
-  const ids = tasks.map(task => task.id)
+/** Starts one agent of a team of the orchestrator's stage, on tasks or on a note, and waits for its report. */
+const runAgent = async ($: Api, seat: Seat, team: Team, label: string, taskIds: readonly string[], prompt: string): Promise<string> => {
+  const { run, pass } = seat
+  const ids = [...taskIds]
   const started = await startAgent({
     type: 'atelier:' + agentName(team),
-    description: 'atelier ' + label + ' on ' + ids.join(', ') + ' (' + run.id + ')',
+    description: 'atelier ' + label + (ids.length === 0 ? '' : ' on ' + ids.join(', ')) + ' (' + run.id + ')',
     prompt,
   })
   const agentId = started.agentId
 
   if (agentId === undefined) {
-    await mutate($, (held, at) => logged(withSide(held, team.name, ids, 'failed'), at, label + ' did not start'))
+    await mutate($, (current, at) => logged(withSide(current, team.name, ids, 'failed'), at, label + ' did not start'))
 
     return reportBlock(label, ids, { status: 'failed', text: 'did not start: ' + started.deny })
   }
 
   const waiting = waitReport($, agentId)
-  const given = await tell($, run.id, label, [['Instructions', teamPrompt(team)], ['Message', prompt]])
+  const given = await tell($, run.id, label, [['Instructions', teamPrompt(team, config)], ['Message', prompt]])
 
-  await mutate($, (held, at) =>
+  await mutate($, (current, at) =>
     logged(
       {
-        ...withSide(held, team.name, ids, 'working'),
-        workers: [...held.workers, { id: agentId, team: team.name, stage: 'build', label, taskIds: ids, status: 'running', startedAt: at, endedAt: null, runs: 1 }],
+        ...withSide(current, team.name, ids, 'working'),
+        workers: [...current.workers, workerOf({ id: agentId, team: team.name, stage: team.stage, label, taskIds: ids, pass: pass.id }, at)],
       },
       at,
-      label + ' started on ' + ids.join(', '),
+      label + ' started' + (ids.length === 0 ? '' : ' on ' + ids.join(', ')),
       given,
     ),
   )
@@ -894,78 +1607,82 @@ const runWorker = async ($: Api, run: Run, team: Team, label: string, tasks: rea
   return reportBlock(label, ids, report)
 }
 
+/** Whether an earlier version stored the run: it has no passes. */
+const isOld = (run: Run): boolean => !Array.isArray((run as Partial<Run>).passes)
+
+/** A stage of an earlier version's pipeline, as this one reads it. */
+type OldStage = Partial<StageDef> & { name: string; kind?: string }
+
 /**
- * The run as it stands. A hook that has waited on its agents reads the run
- * as it was before the wait; an update reads it again, so this one writes
- * back what it read.
+ * A run an earlier version stored, as this one reads it, for the board and
+ * the status to show. This version cannot take one on that was under way:
+ * it is marked stopped. What its check stages reported is kept, as passes.
  */
-const runNow = async ($: Api): Promise<Run | null> => {
-  const seen: { run: Run | null } = { run: null }
+const upgraded = (stored: Run, at: number): Run => {
+  const old = stored as unknown as Record<string, unknown> & { phase: string; stage?: string; stages?: OldStage[]; reviews?: { label: string; status: string; text: string; stage?: string }[] }
+  const reviews = Array.isArray(old.reviews) ? old.reviews : []
+  const isUnderWay = old.phase !== 'done' && old.phase !== 'stopped'
+  // A run stored before stages were a list went through design, build and review.
+  const stages: StageDef[] = Array.isArray(old.stages)
+    ? old.stages.map(stage => ({
+        name: stage.name,
+        isBuiltin: stage.isBuiltin ?? false,
+        description: stage.description ?? '',
+        mode: stage.mode ?? (stage.kind === 'design' ? 'lead' : stage.kind === 'build' ? 'orchestrated' : 'parallel'),
+        orchestrator: null,
+        run: stage.run ?? '',
+        sendsBack: null,
+        decisions: stage.kind === 'check' ? 'end' : (stage.decisions ?? null),
+      }))
+    : DEFAULT_CONFIG.stages.filter(stage => stage.name !== 'tests')
+  const readAt = [...new Set(reviews.map(review => (typeof review.stage === 'string' ? review.stage : 'review')))]
+  const passes: Pass[] = readAt.map((stage, index) => {
+    const mine = reviews.filter(review => (review.stage ?? 'review') === stage)
+    const sorted = mine.map(review => ({ label: review.label, ...sortReport(review.text) }))
 
-  await update($, runAtom, run => {
-    seen.run = run
-
-    return run
+    return {
+      id: index + 1,
+      stage,
+      state: 'over',
+      verdict: 'pass',
+      startedAt: stored.startedAt,
+      endedAt: null,
+      from: '',
+      sent: '',
+      report: mine.map(review => '### ' + review.label + ' (' + review.status + ')\n\n' + (sortReport(review.text).rest || '(nothing beyond what it sorted)')).join('\n\n'),
+      fix: sorted.filter(part => part.fix !== '').map(part => '### ' + part.label + '\n\n' + part.fix).join('\n\n'),
+      decide: sorted.filter(part => part.decide !== '').map(part => '### ' + part.label + '\n\n' + part.decide).join('\n\n'),
+      answer: '',
+      outcome: 'read by an earlier version',
+    }
   })
-
-  return seen.run
-}
-
-/** The quick fixes the reviewers of a run ask for, under each one's label. */
-const quickFixes = (run: Run): { label: string; quick: string }[] =>
-  run.reviews.map((review: Review) => ({ label: review.label, quick: sortReview(review.text).quick })).filter(part => part.quick !== '')
-
-/**
- * Hands the lead the reviews in one message, once the last is in: what each
- * reviewer sorted for it, then the quick fixes, which were the orchestrator's
- * to have made. closing is the orchestrator's report on those, when it ended
- * with the reviews in. Says whether the message went.
- */
-const deliverReviews = async ($: Api, closing?: string): Promise<boolean> => {
-  const run = await runNow($)
-
-  if (run === null || run.phase !== 'review' || run.workers.some(worker => worker.stage === 'review' && worker.status === 'running')) {
-    return false
+  const { reviews: _reviews, checks: _checks, maxRounds: _rounds, ...rest } = old
+  const run: Run = {
+    ...(rest as unknown as Run),
+    phase: isUnderWay ? 'stopped' : (old.phase as Phase),
+    stage: typeof old.stage === 'string' ? old.stage : (old.phase === 'review' || old.phase === 'check') ? 'review' : 'build',
+    stages,
+    passes,
+    returns: {},
+    granted: {},
+    returning: [],
+    workers: stored.workers.map(worker => ({ ...worker, pass: 0, report: '' })),
+    tests: stored.tests === null ? null : { at: stored.tests.at, command: stored.tests.command, exitCode: stored.tests.exitCode },
+    base: stored.base ?? null,
   }
 
-  const fixes = quickFixes(run)
-  const body = [
-    ...run.reviews.map((review: Review) => {
-      const kept = sortReview(review.text).lead
-
-      return '## ' + review.label + ' (' + review.status + ')\n\n' + (kept !== '' ? kept : review.text.trim() === '' ? '(no report)' : 'Nothing for the design lead.')
-    }),
-    ...(fixes.length === 0
-      ? []
-      : ['## Quick fixes ' + (closing === undefined ? 'nobody made' : 'sent to the orchestrator'), ...fixes.map(part => '### ' + part.label + '\n\n' + part.quick)]),
-    ...(closing === undefined ? [] : ['## The orchestrator\'s report\n\n' + (closing.trim() === '' ? '(it ended without one)' : closing.trim())]),
-  ].join('\n\n')
-  const path = RUNS + '/' + run.id + '/review.md'
-  const what =
-    fixes.length === 0
-      ? 'The reviewers\' reports follow'
-      : closing === undefined
-        ? 'The reviewers\' reports follow. The quick fixes they ask for did not reach the orchestrator, so none was made: they are listed under the reports'
-        : 'The reviewers sorted what they found: what takes a decision follows, then the quick fixes, which went to the orchestrator, and its report on them'
-
-  const message = 'Run ' + run.id + ' is built and its tests pass. ' + what + ' (also in ' + path + '). Go through them with the person: what to fix, what to leave.\n\n' + tail(body, 40_000)
-  const given = await tell($, run.id, 'reviews', [['Message to the design lead', message]])
-
-  await mutate($, (held, at) => logged({ ...held, phase: 'done' }, at, 'reviews delivered to the lead', given))
-  await $.fs.write(path, '# Reviews of run ' + run.id + '\n\n' + body + '\n').catch(() => undefined)
-  outbox.push(message)
-  void refreshChanges($).catch(() => undefined)
-
-  return true
+  return isUnderWay
+    ? logged(run, at, 'stopped as atelier loaded: an earlier version started this run, and this one cannot take it on. Start a new run from its spec.')
+    : run
 }
 
-/** The build team an agent works for in the run under way, when it is one. */
+/** The team that writes an agent of the run under way works for, when it is one: the path guard holds it to its files. */
 const crewOf = async ($: Api, agentId: string): Promise<{ team: Team; run: Run } | null> => {
   const run = await read($, runAtom)
   const worker = run?.workers.find(item => item.id === agentId)
-  const team = worker?.stage === 'build' ? config.teams.find(item => item.name === worker.team) : undefined
+  const team = worker === undefined || worker.team === 'orchestrator' ? undefined : config.teams.find(item => item.name === worker.team)
 
-  return run !== null && team !== undefined ? { team, run } : null
+  return run !== null && team !== undefined && writes(team) ? { team, run } : null
 }
 
 /** The path as the project names it, links resolved where the file exists. */
@@ -985,21 +1702,27 @@ const projectPath = async ($: Api, path: string): Promise<string | null> => {
   return relativeTo(cwd, path)
 }
 
+
 export const register: Register = on => {
   on('session.start', async ($, e, next) => {
     await $.command.register({
       name: 'atelier',
-      description: 'Turn the software factory on or off, open its board, set the subject, stop a run',
-      argumentHint: '[on|off|status|board|focus|init|use|save|reload|stop]',
+      description: 'Turn the software factory on or off, open its board, set the subject, edit its workflow, stop a run',
+      argumentHint: '[on|off|status|board|focus|init|edit|use|save|reload|stop]',
     })
     // A session with atelier off does not go through the project's files.
     await loadConfig($, await read($, enabledAtom))
     await registerAgents($)
-    // The one place agents are started and the lead is written to: see drain.
+    const at = await $.clock.now()
+
+    await update($, runAtom, run => (run === null || !isOld(run) ? run : upgraded(run, at)))
+    // The one place agents are started, the lead is written to and the run
+    // moves on from: see drain and advance.
     $.clock.every(250, () => {
       void drain($)
+      void advance($)
     })
-    // While a run builds, the board follows what it changes.
+    // While a run is under way, the board follows what it changes.
     $.clock.every(10_000, () => {
       void refreshChanges($, true).catch(() => undefined)
     })
@@ -1021,23 +1744,23 @@ export const register: Register = on => {
     })
     await $.tool.register({
       name: 'start',
-      description: 'Starts an atelier run from a spec the person has agreed to: an orchestrator dispatches implementers and testers on the tasks, runs the tests, sends each team what failed and, once they pass, starts the reviewers and has their quick fixes made. Returns as soon as the run has started; it goes on in the background.',
+      description: 'Starts an atelier run from a spec the person has agreed to. The run goes through the stages of the workflow in their order, the atelier moving it from one to the next: a stage with an orchestrator, which dispatches its teams on the tasks; a stage whose teams all work at once on the same input; a command, such as the tests. A stage may send the run back to an earlier one with what it found to fix. Takes the tasks where a stage with an orchestrator has teams that write, and the spec alone otherwise. Returns as soon as the run has started; it goes on in the background.',
       inputSchema: {
         type: 'object',
         properties: {
           spec_path: { type: 'string', description: 'The spec file, usually .atelier/specs/<slug>.md.' },
           tasks: {
             type: 'array',
-            description: 'The interface contract, one entry per task: a unit both teams can do alone.',
+            description: 'The interface contract, one entry per task: a unit every team can do alone. Left out where no stage hands out tasks.',
             items: {
               type: 'object',
               properties: {
                 id: { type: 'string', description: 'Short and unique: T1, T2.' },
                 title: { type: 'string' },
-                contract: { type: 'string', description: 'What both teams work from: the names, the signatures, the behaviour, the errors and edge cases.' },
+                contract: { type: 'string', description: 'What every team works from: the names, the signatures, the behaviour, the errors and edge cases.' },
                 paths: {
                   type: 'object',
-                  description: 'The files of the task each build team owns, by team name: { "implementers": ["src/retry.ts"], "testers": ["tests/retry.test.ts"] }. No other team writes them. A team of the project\'s own takes part in the task only when it is named here.',
+                  description: 'The files of the task each team that writes owns, by team name: { "implementers": ["src/retry.ts"], "testers": ["tests/retry.test.ts"] }. No other team writes them. A team of the project\'s own takes part in the task only when it is named here.',
                   additionalProperties: { type: 'array', items: { type: 'string' } },
                 },
               },
@@ -1046,18 +1769,18 @@ export const register: Register = on => {
             },
           },
         },
-        required: ['spec_path', 'tasks'],
+        required: ['spec_path'],
         additionalProperties: false,
       },
     })
     await $.tool.register({
       name: 'status',
-      description: 'Says where atelier stands: the subject, the run\'s phase, each task, the agents running and the questions waiting.',
+      description: 'Says where atelier stands: the subject, the stage the run is at and a return under way, each task, the agents running and the questions waiting.',
       inputSchema: { type: 'object', properties: {}, additionalProperties: false },
     })
     await $.tool.register({
       name: 'answer',
-      description: 'Answers a question the orchestrator of the run sent up, by its id. The orchestrator waits on it.',
+      description: 'Answers a question of the run by its id: one an orchestrator sent up, which it waits on, or one the run itself asks, which it waits on before it goes on.',
       inputSchema: {
         type: 'object',
         properties: { question_id: { type: 'string' }, answer: { type: 'string' } },
@@ -1066,35 +1789,30 @@ export const register: Register = on => {
       },
     })
 
-    // The orchestrator's tools: in its tool list from its first request.
+    // The orchestrators' tools: in their tool lists from their first request.
     await $.tool.register({
       name: 'dispatch',
       isDeferred: false,
-      description: 'Starts agents of one build team, or of all, on tasks of the run and returns each agent\'s report once all have finished. The tasks are shared out among the team\'s agents.',
+      description: 'Starts agents of one team of your stage, or of all, and returns each agent\'s report once all have finished. A team that writes works on tasks, shared out among its agents; one that reads is given your note.',
       inputSchema: {
         type: 'object',
         properties: {
-          team: { type: 'string', description: 'A build team\'s name, or all (the default): each team on the tasks it takes part in.' },
-          task_ids: { type: 'array', items: { type: 'string' }, description: 'Default: every task.' },
-          agents: { type: 'integer', description: 'How many agents each team gets, held within its min and max and to one per task at most. Default: its max.' },
+          team: { type: 'string', description: 'A team of your stage, or all (the default): the teams that write, each on the tasks it takes part in; every team where none writes.' },
+          task_ids: { type: 'array', items: { type: 'string' }, description: 'For the teams that write. Default: every task.' },
+          agents: { type: 'integer', description: 'How many agents each team gets, held within its min and max, and to one per task at most for a team that writes. Default: its max.' },
+          notes: {
+            type: 'object',
+            description: 'By team name, what its agents are told beside the spec: for a team that reads, what to read and why; for one that writes, what it must know beside its tasks.',
+            additionalProperties: { type: 'string' },
+          },
         },
-        additionalProperties: false,
-      },
-    })
-    await $.tool.register({
-      name: 'run_tests',
-      isDeferred: false,
-      description: 'Runs the project\'s test command and returns its exit code and the end of its output. With task_id, and a per-task command configured, runs that task\'s tests alone.',
-      inputSchema: {
-        type: 'object',
-        properties: { task_id: { type: 'string' } },
         additionalProperties: false,
       },
     })
     await $.tool.register({
       name: 'mark',
       isDeferred: false,
-      description: 'Records what the tests say of a task on the board the person follows: green, red or blocked, with a one-line note.',
+      description: 'Records a task as green, red or blocked, with a one-line note, on the board the person follows.',
       inputSchema: {
         type: 'object',
         properties: {
@@ -1109,7 +1827,7 @@ export const register: Register = on => {
     await $.tool.register({
       name: 'feedback',
       isDeferred: false,
-      description: 'Wakes the agents that hold the given tasks with your message and returns their new reports once all have finished. One round of feedback counts against each task named.',
+      description: 'Wakes the agents that hold the given tasks, or the latest agents of a team that reads, with your message, and returns their new reports once all have finished.',
       inputSchema: {
         type: 'object',
         properties: {
@@ -1118,11 +1836,11 @@ export const register: Register = on => {
             items: {
               type: 'object',
               properties: {
-                team: { type: 'string', description: 'The build team at fault.' },
-                task_ids: { type: 'array', items: { type: 'string' } },
-                message: { type: 'string', description: 'What failed and what the spec says. No code of the other team.' },
+                team: { type: 'string', description: 'A team of your stage.' },
+                task_ids: { type: 'array', items: { type: 'string' }, description: 'The tasks at fault, for a team that writes.' },
+                message: { type: 'string', description: 'What failed and what the spec says. No code of another team.' },
               },
-              required: ['team', 'task_ids', 'message'],
+              required: ['team', 'message'],
               additionalProperties: false,
             },
           },
@@ -1142,38 +1860,24 @@ export const register: Register = on => {
         additionalProperties: false,
       },
     })
-    await $.tool.register({
-      name: 'review',
-      isDeferred: false,
-      description: 'Starts the reviewers once the tests pass and returns once all have read, as long a call as a dispatch. What they find that takes a decision goes to the design lead, not to you; the quick fixes they ask for come back in the result, yours to have made.',
-      inputSchema: {
-        type: 'object',
-        properties: {
-          summary: { type: 'string', description: 'What was built, the rounds it took, what was left open.' },
-          depth: { type: 'string', enum: ['full', 'light'], description: 'full (the default): each review team at its max. light, for a small change: each at its min.' },
-        },
-        required: ['summary'],
-        additionalProperties: false,
-      },
-    })
 
     return next(e)
   })
 
-  // The lead's tools are the main loop's alone, the orchestrator's its own.
+  // The lead's tools are the main loop's alone, the orchestrators' their own.
   on('tool.offer', { tool: /^mcp__atelier__/ }, ($, e) => {
     const name = e.tool.replace('mcp__atelier__', '')
     const isLeads = ['focus', 'start', 'status', 'answer'].includes(name)
 
     return {
-      isOffered: isLeads ? e.agentId === undefined : e.subagentType === 'atelier:orchestrator',
+      isOffered: isLeads ? e.agentId === undefined : (e.subagentType ?? '').startsWith('atelier:orchestrator-'),
     }
   })
 
-  // The model is offered the design teams alone; a run's agents are the
-  // mod's to start, and each can still be woken with a message.
+  // The model is offered the teams of the lead's stage alone; a run's agents
+  // are the mod's to start, and each can still be woken with a message.
   on('agent.offer', { agent: /^atelier:/ }, ($, e) => ({
-    isOffered: e.agentId !== undefined || teamsAt(config, 'design').some(team => 'atelier:' + agentName(team) === e.agent),
+    isOffered: e.agentId !== undefined || leadTeamsOf(config).some(team => 'atelier:' + agentName(team) === e.agent),
   }))
 
   on('command.run', { command: 'atelier' }, async ($, e) => {
@@ -1254,10 +1958,62 @@ export const register: Register = on => {
           ? [
               'Wrote ' + CONFIG_PATH + '. ' + seen + (found.length === 0 ? ': every key is at its default, and test.command is yours to set.' : '.'),
               ...problemLines(),
-              ...(suite().length === 0 ? [] : [testsLine()]),
+              ...(testCommandsOf(config).length === 0 ? [] : [testsLine()]),
             ].join('\n')
           : CONFIG_PATH + ' is already there; it was left as it is. ' + seen + '. /atelier init force writes the file again from that.',
       }
+    }
+
+    if (verb === 'edit') {
+      // A server started before holds a start document that may be stale: it makes way.
+      stopEditor()
+
+      const cwd = await $.session.cwd()
+      const found = await scanProject($).catch(() => [])
+      const init = template(found)
+      let version = ''
+
+      try {
+        const manifest: unknown = JSON.parse(await $.fs.read($.plugin.root + '/.claude-plugin/plugin.json'))
+
+        version = typeof manifest === 'object' && manifest !== null && 'version' in manifest && typeof manifest.version === 'string' ? manifest.version : ''
+      } catch {
+        // The page shows no version.
+      }
+
+      const started = await editorStarted(
+        $,
+        startEditor(
+          $,
+          JSON.stringify({
+            cwd,
+            project: { path: cwd + '/' + CONFIG_PATH, init },
+            globals: { dir: await globalDir($), chosen: await chosenGlobal($) },
+            told: parseConfig(init).config,
+            version,
+          }),
+        ),
+      )
+
+      if (started.url === undefined) {
+        stopEditor()
+
+        return {
+          text:
+            'The workflow editor could not start: ' + started.problem + '.' +
+            (started.problem.includes('Node 22.18') ? '' : ' It needs Node 22.18 or later, as node on the PATH.'),
+        }
+      }
+
+      const saving = 'Saving there writes the YAML: a run reads the config as it starts, and /atelier reload reads it now.'
+
+      try {
+        await $.process.run(['sh', '-c', '(xdg-open "$1" || open "$1") >/dev/null 2>&1 &', 'sh', started.url])
+      } catch {
+        return { text: 'Could not start a browser. The workflow editor is at ' + started.url + '\n' + saving }
+      }
+
+      return { text: 'The workflow editor is at ' + started.url + '\n' + saving }
     }
 
     if (verb === 'use' || verb === 'save') {
@@ -1365,24 +2121,13 @@ export const register: Register = on => {
     if (verb === 'stop') {
       const run = await read($, runAtom)
 
-      if (run === null || run.phase === 'done' || run.phase === 'stopped') {
+      if (run === null || run.phase !== 'running') {
         return { text: 'No run is under way.' }
       }
 
-      await mutate($, (current, at) => logged({ ...current, phase: 'stopped' }, at, 'stopped by the person'))
+      await finish($, 'stopped', 'the person stopped it')
 
-      // Free every call of the orchestrator that waits: it reads the stop.
-      for (const [id, resolve] of [...reportWaiters]) {
-        reportWaiters.delete(id)
-        resolve({ status: 'stopped', text: '' })
-      }
-
-      for (const [id, resolve] of [...answerWaiters]) {
-        answerWaiters.delete(id)
-        resolve(STOPPED)
-      }
-
-      return { text: 'Run ' + run.id + ' is stopped. The orchestrator ends at its next tool call; an agent mid-task finishes its turn.' }
+      return { text: 'Run ' + run.id + ' is stopped: its last message goes to the design lead. An orchestrator at work ends at its next tool call; an agent mid-task finishes its turn.' }
     }
 
     return { text: verb === '' || verb === 'status' ? await status() : USAGE }
@@ -1403,7 +2148,7 @@ export const register: Register = on => {
     }
 
     const isBriefed = await read($, briefedAtom)
-    const note = isBriefed ? leadReminder(await read($, runAtom), await read($, focusAtom)) : leadBrief(config)
+    const note = isBriefed ? leadReminder(await read($, runAtom), await read($, focusAtom), config) : leadBrief(config)
 
     if (!isBriefed) {
       await update($, briefedAtom, () => true)
@@ -1442,8 +2187,9 @@ export const register: Register = on => {
     result: statusText(await read($, enabledAtom), await read($, focusAtom), await read($, runAtom), await read($, designAtom), await $.clock.now()),
   }))
 
+
   // Starting a run goes through the permission check as any tool that
-  // writes does: the person sees the teams being launched.
+  // writes does: the person sees the run being launched.
   on('tool.run', { tool: 'mcp__atelier__start' }, async ($, e) => {
     const input = e as unknown as Record<string, unknown>
 
@@ -1457,8 +2203,30 @@ export const register: Register = on => {
 
     const current = await read($, runAtom)
 
-    if (current !== null && (current.phase === 'build' || current.phase === 'review')) {
-      return { deny: 'Run ' + current.id + ' is still in its ' + current.phase + ' phase. Wait for it, or have the person stop it with /atelier stop.' }
+    if (current !== null && current.phase === 'running') {
+      return { deny: 'Run ' + current.id + ' is still under way, at ' + whereOf(current) + '. Wait for its last message, or have the person stop it with /atelier stop.' }
+    }
+
+    // A run reads the project's YAML as it starts.
+    await loadConfig($)
+    await registerAgents($)
+
+    // The stages it goes through, in order. With none, the workflow ends at design.
+    const order = runStagesOf(config)
+    const first = order[0]
+
+    if (first === undefined) {
+      return {
+        deny: 'This workflow ends at design: no stage follows it for a run to go through (' + CONFIG_PATH + ': stages, and the teams that are on). The spec settled with the person is its result, and there is nothing to start.',
+      }
+    }
+
+    const idle = order.find(stage => stage.mode === 'command' && commandsOf(config, stage).length === 0)
+
+    if (idle !== undefined) {
+      return {
+        deny: 'The ' + idle.name + ' stage runs a command, and none is known: ' + (idle.isBuiltin && idle.name === 'tests' ? 'the project\'s test command goes in test.command' : 'its command goes in its run') + ' in ' + CONFIG_PATH + '. Ask the person which it is and have it written there, then start the run.',
+      }
     }
 
     const specPath = text(input.spec_path)
@@ -1470,84 +2238,69 @@ export const register: Register = on => {
       return { deny: 'Cannot read the spec at "' + specPath + '". Write it first, then start the run.' }
     }
 
-    // A run reads the project's YAML as it starts.
-    await loadConfig($)
-    await registerAgents($)
-
-    const parsed = tasksOf(input.tasks)
+    const takers = taskTeamsOf(config)
+    const listed = input.tasks
+    // A run where no stage hands out tasks takes the spec alone.
+    const parsed: TaskInput =
+      takers.length > 0
+        ? tasksOf(listed)
+        : listed === undefined || listed === null || (Array.isArray(listed) && listed.length === 0)
+          ? { tasks: [] }
+          : { problem: 'No stage of this workflow hands out tasks (its stages: ' + order.map(stage => stage.name).join(', ') + '): start the run with the spec alone, without tasks.' }
 
     if ('problem' in parsed) {
       return { deny: parsed.problem }
     }
 
-    // A design team's min is how many of its agents a spec must have been through.
+    // A min at the lead's stage is how many of the team's agents a spec must have been through.
     const design = await read($, designAtom)
-    const owed = teamsAt(config, 'design').find(team => design.filter(agent => agent.team === team.name && agent.status === 'done').length < team.min)
+    const owed = leadTeamsOf(config).find(team => design.filter(agent => agent.team === team.name && agent.status === 'done').length < team.min)
 
     if (owed !== undefined) {
-      return { deny: 'This project wants at least ' + plural(owed.min, 'agent') + ' of the ' + owed.name + ' team to have read a spec before it is built (atelier:' + agentName(owed) + '). Dispatch them on ' + specPath + ', settle what they find with the person, then start the run.' }
+      return { deny: 'This project wants at least ' + plural(owed.min, 'agent') + ' of the ' + owed.name + ' team to have read a spec before a run starts (atelier:' + agentName(owed) + '). Dispatch them on ' + specPath + ', settle what they find with the person, then start the run.' }
     }
 
     const at = await $.clock.now()
     const slug = (specPath.split('/').at(-1) ?? 'run').replace(/\.[^.]*$/, '').replace(/[^A-Za-z0-9_-]+/g, '-').slice(0, 40)
-    const run: Run = {
+    const made: Run = {
       id: (slug === '' ? 'run' : slug) + '-' + Math.round(at).toString(36),
       specPath,
       startedAt: at,
-      phase: 'build',
-      maxRounds: config.maxRounds,
+      phase: 'running',
+      stage: first.name,
+      // The pipeline as it starts: the board shows it, and the run goes through it.
+      stages: config.stages,
+      passes: [],
+      returns: {},
+      granted: {},
+      returning: [],
       tasks: parsed.tasks,
       workers: [],
       questions: [],
-      log: [{ at, text: 'run started with ' + plural(parsed.tasks.length, 'task') }],
+      log: [{ at, text: parsed.tasks.length > 0 ? 'run started with ' + plural(parsed.tasks.length, 'task') : 'run started on the spec alone' }],
       tests: null,
-      reviews: [],
       base: null,
     }
 
     // What the working tree holds now: the board shows what the run changes from here.
     await $.fs.write(DIR + '/.gitignore', 'runs/\n', { ifVersion: 0 }).catch(() => undefined)
-    run.base = await snapshot($, run.id, '')
+    made.base = await snapshot($, made.id, '')
     changes = null
     changesOf = ''
 
-    await update($, runAtom, () => run)
+    // It starts at its first stage, whatever its mode; the session's timer launches it.
+    await update($, runAtom, () => entered(made, first.name, at))
     await update($, designAtom, () => [])
-    const brief = orchestratorBrief(run, spec, config)
-    const started = await startAgent({
-      type: 'atelier:orchestrator',
-      description: 'atelier orchestrator (' + run.id + ')',
-      prompt: brief,
-    })
-    const agentId = started.agentId
+    void publish($)
 
-    if (agentId === undefined) {
-      await mutate($, (held, now) => logged({ ...held, phase: 'stopped' }, now, 'the orchestrator did not start'))
-
-      return { deny: 'The orchestrator did not start: ' + started.deny }
-    }
-
-    const given = await tell($, run.id, 'orchestrator', [['Instructions', orchestratorPrompt(config)], ['Message', brief]])
-
-    await mutate($, (held, now) =>
-      logged(
-        {
-          ...held,
-          workers: [...held.workers, { id: agentId, team: 'orchestrator', stage: 'orchestrator', label: 'orchestrator', taskIds: [], status: 'running', startedAt: at, endedAt: null, runs: 1 }],
-        },
-        now,
-        'orchestrator started',
-        given,
-      ),
-    )
+    const commands = order.filter(stage => stage.mode === 'command').flatMap(stage => commandsOf(config, stage).map(command => stage.name + ': ' + command))
 
     return {
       result: [
-        'Run ' + run.id + ' started on ' + plural(run.tasks.length, 'task') + ': an orchestrator is dispatching ' +
-          teamsAt(config, 'build').map(team => team.name + ' (' + team.min + '-' + team.max + ')').join(', ') + '.',
-        suite().length === 0 ? 'No test command is known (' + CONFIG_PATH + ', test.command): the orchestrator will ask for one.' : 'Tests: ' + suite().map(job => job.command).join(' ; '),
+        'Run ' + made.id + ' started ' + (made.tasks.length > 0 ? 'on ' + plural(made.tasks.length, 'task') : 'on the spec alone') + '. It goes through ' + order.map(stage => stage.name).join(', ') + ', starting with ' + first.name + '.',
+        commands.length === 0 ? '' : 'Commands: ' + commands.join(' ; '),
         configProblems.length === 0 ? '' : 'Problems in ' + CONFIG_PATH + ': ' + configProblems.join('; '),
-        'It runs in the background. Tell the person it has started and that /atelier board opens the board, then end your turn: questions and the reviews will reach you as messages, each starting a turn of yours. Do not wait on the run or ask its status in a loop.',
+        'It runs in the background. Tell the person it has started and that /atelier board opens the board, then end your turn: its questions and its last message reach you as messages, each starting a turn of yours. Do not wait on the run or ask its status in a loop.',
       ]
         .filter(line => line !== '')
         .join('\n'),
@@ -1565,13 +2318,56 @@ export const register: Register = on => {
       return { deny: 'Only the design lead answers a question.' }
     }
 
-    if (question === undefined || answer === '') {
+    if (run === null || question === undefined || answer === '') {
       return { deny: 'No question has the id "' + id + '", or the answer is empty. Open: ' + (run?.questions.filter(item => item.answer === null).map(item => item.id).join(', ') || 'none') + '.' }
     }
 
-    await mutate($, (held, at) =>
-      logged({ ...held, questions: held.questions.map(item => (item.id === id ? { ...item, answer } : item)) }, at, id + ' answered'),
-    )
+    if (question.answer !== null) {
+      return { deny: id + ' is already answered: ' + question.answer }
+    }
+
+    // A question an earlier version stored is an orchestrator's.
+    const about = question.about ?? 'escalate'
+    const choice = choiceOf(answer)
+
+    if (about === 'then' && choice !== 'retry' && choice !== 'continue' && choice !== 'stop') {
+      return { deny: 'Start the answer to ' + id + ' with retry, continue or stop; what follows the word goes to the teams with a retry.' }
+    }
+
+    const pass = run.passes.find(item => item.id === question.pass)
+    // What follows the word of a retry goes with what the stage sends back.
+    const note = about === 'then' ? answer.replace(/^\s*\S+[\s,.:;-]*/, '').trim() : answer
+
+    await mutate($, (held, at) => {
+      const answered = logged({ ...held, questions: held.questions.map(item => (item.id === id ? { ...item, answer } : item)) }, at, id + ' answered' + (about === 'then' ? ': ' + choice : ''))
+      const asking = held.passes.find(item => item.id === question.pass)
+
+      if (about === 'escalate' || asking === undefined || asking.state !== 'asking' || held.phase !== 'running') {
+        return answered
+      }
+
+      // The engine's own question: the pass is judged again, with the answer.
+      return withPass(
+        { ...answered, granted: choice === 'retry' ? { ...held.granted, [asking.stage]: (held.granted[asking.stage] ?? 0) + 1 } : held.granted },
+        asking.id,
+        item => ({ ...item, state: 'closed', answer: about === 'decisions' ? answer : note === '' ? item.answer : [item.answer, note].filter(part => part !== '').join('\n\n') }),
+      )
+    })
+
+    if (about !== 'escalate') {
+      return {
+        result:
+          run.phase !== 'running' || pass?.state !== 'asking'
+            ? 'Recorded, but the run no longer waits on ' + id + '.'
+            : about === 'decisions'
+              ? 'Recorded: the run goes on with the person\'s decisions.'
+              : choice === 'retry'
+                ? 'Recorded: ' + pass.stage + ' sends the run back once more.'
+                : choice === 'continue'
+                  ? 'Recorded: the run goes on past ' + pass.stage + '.'
+                  : 'Recorded: the run stops, and its last message follows.',
+      }
+    }
 
     const resolve = answerWaiters.get(id)
 
@@ -1587,61 +2383,108 @@ export const register: Register = on => {
 
   on('tool.call', { tool: 'mcp__atelier__dispatch' }, async ($, e) => {
     const input = e as unknown as Record<string, unknown>
-    const run = await runOf($, e.agentId)
+    const seat = await seatOf($, e.agentId)
 
-    if (typeof run === 'string') {
-      return { deny: run }
+    if (typeof seat === 'string') {
+      return { deny: seat }
     }
 
-    const build = teamsAt(config, 'build')
+    const { run, pass, stage } = seat
+    const teams = teamsAt(config, stage.name)
+    const writing = teams.filter(writes)
     const named = text(input.team) || 'all'
-    const chosen = named === 'all' ? build : build.filter(team => team.name === named)
+    // all: the teams that write, each on its tasks; every team where none writes.
+    const chosen = named === 'all' ? (writing.length > 0 ? writing : teams) : teams.filter(team => team.name === named)
     const ids = texts(input.task_ids)
     const unknown = ids.filter(id => !run.tasks.some(task => task.id === id))
+    const notes = Object.entries(typeof input.notes === 'object' && input.notes !== null ? input.notes : {})
 
     if (unknown.length > 0 || chosen.length === 0) {
-      return { deny: 'Unknown task or team. Tasks: ' + run.tasks.map(task => task.id).join(', ') + '; team: all, ' + build.map(team => team.name).join(', ') + '.' }
+      return { deny: 'Unknown task or team. Tasks: ' + (run.tasks.map(task => task.id).join(', ') || 'none') + '; teams of your stage: all, ' + teams.map(team => team.name).join(', ') + '.' }
     }
 
+    const strangers = notes.filter(([team]) => !teams.some(item => item.name === team)).map(([team]) => team)
+
+    if (strangers.length > 0) {
+      return { deny: 'notes go by team of your stage: ' + strangers.join(', ') + ' is none of ' + teams.map(team => team.name).join(', ') + '.' }
+    }
+
+    const noteOf = (team: Team): string => text(notes.find(([name]) => name === team.name)?.[1])
     const tasks = ids.length === 0 ? run.tasks : run.tasks.filter(task => ids.includes(task.id))
     const asked = typeof input.agents === 'number' ? Math.round(input.agents) : undefined
     const spec = await readSpec($, run)
-    const plans: { team: Team; label: string; tasks: readonly Task[] }[] = []
+    const plans: { team: Team; label: string; taskIds: string[]; prompt: string }[] = []
     const joined: Worker[] = []
     const full: string[] = []
 
     for (const team of chosen) {
+      const atWork = run.workers.filter(worker => worker.team === team.name && worker.status === 'running')
+      const count = Math.min(team.max - atWork.length, Math.max(team.min, Math.min(team.max, asked ?? team.max)))
+      const taken = run.workers.filter(worker => worker.team === team.name).length
+
+      if (!writes(team)) {
+        // A team that reads is given the stage's input and the note; a call
+        // that comes again while its agents read waits on them.
+        if (atWork.length > 0) {
+          joined.push(...atWork)
+        } else if (count < 1) {
+          full.push(team.name)
+        } else {
+          const input = inputOf(run, pass)
+          const angles: (Angle | null)[] = team.angles.length > 0 ? team.angles.slice(0, count) : Array.from({ length: count }, () => null)
+
+          plans.push(
+            ...angles.map((angle, index) => ({
+              team,
+              label: (angle === null ? team.name + '-' + (taken + index + 1) : team.name + ':' + angle.name) + (angle === null ? '' : roundOf(run, pass)),
+              taskIds: [],
+              prompt: stageBrief(run, spec, stage, angle, input, noteOf(team)),
+            })),
+          )
+        }
+
+        continue
+      }
+
       // A team named alone takes every task listed; under all, those it takes part in.
       const mine = named === 'all' ? tasks.filter(task => team.name in task.sides) : tasks
-      const atWork = run.workers.filter(worker => worker.team === team.name && worker.status === 'running')
       // A call that comes again while its agents work starts no second agent
       // on a task: it waits on the one at work, within the team's max.
       const free = mine.filter(task => !atWork.some(worker => worker.taskIds.includes(task.id)))
-      const count = Math.min(team.max - atWork.length, Math.max(team.min, Math.min(team.max, asked ?? team.max)))
-      const taken = run.workers.filter(worker => worker.team === team.name).length
 
       joined.push(...atWork.filter(worker => worker.taskIds.some(id => mine.some(task => task.id === id))))
 
       if (free.length > 0 && count < 1) {
         full.push(team.name)
       } else if (free.length > 0) {
-        plans.push(...shareOut(free, count).map((group, index) => ({ team, label: team.name + '-' + (taken + index + 1), tasks: group })))
+        plans.push(
+          ...shareOut(free, count).map((group, index) => {
+            const label = team.name + '-' + (taken + index + 1)
+
+            return {
+              team,
+              label,
+              taskIds: group.map(task => task.id),
+              prompt: workerBrief(run, spec, team, label, group) + (noteOf(team) === '' ? '' : '\n\n---\n\nFrom the orchestrator, before you start:\n\n' + noteOf(team)),
+            }
+          }),
+        )
       }
     }
 
     if (plans.length === 0 && joined.length === 0) {
       return {
-        deny: full.length === 0 ? 'No team takes part in these tasks.' : 'The ' + full.join(', ') + ' team has its most agents at work: dispatch these tasks once one has reported.',
+        deny: full.length === 0 ? 'No team takes part in these tasks.' : 'The ' + full.join(', ') + ' team has its most agents at work: dispatch it again once one has reported.',
       }
     }
 
     const reports = await Promise.all([
-      ...plans.map(plan => runWorker($, run, plan.team, plan.label, plan.tasks, workerBrief(run, spec, plan.team, plan.label, plan.tasks))),
+      ...plans.map(plan => runAgent($, seat, plan.team, plan.label, plan.taskIds, plan.prompt)),
       ...joined.map(async (worker): Promise<string> => {
         const waiting = awaited.get(worker.id)
 
         return waiting === undefined
-          ? worker.label + ' (' + worker.taskIds.join(', ') + '): at work since an earlier call that no longer waits on it. No second agent was started: mcp__atelier__status shows when it has reported.'
+          ? worker.label + (worker.taskIds.length === 0 ? '' : ' (' + worker.taskIds.join(', ') + ')') + ': at work since an earlier call that no longer waits on it. No second agent was started: mcp__atelier__status shows when it has reported.'
           : reportBlock(worker.label, worker.taskIds, await held($, waiting)) + '\n(' + worker.label + ' was already at work when this call came: no second agent was started.)'
       }),
     ])
@@ -1651,45 +2494,82 @@ export const register: Register = on => {
 
   on('tool.call', { tool: 'mcp__atelier__feedback' }, async ($, e) => {
     const input = e as unknown as Record<string, unknown>
-    const run = await runOf($, e.agentId)
+    const seat = await seatOf($, e.agentId)
 
-    if (typeof run === 'string') {
-      return { deny: run }
+    if (typeof seat === 'string') {
+      return { deny: seat }
     }
 
-    const build = teamsAt(config, 'build')
+    const { run, pass, stage } = seat
+    const teams = teamsAt(config, stage.name)
     const items = (Array.isArray(input.items) ? input.items : []).map(item => {
       const fields = (typeof item === 'object' && item !== null ? item : {}) as Record<string, unknown>
 
       return {
-        team: build.find(team => team.name === text(fields.team)),
+        team: teams.find(team => team.name === text(fields.team)),
         ids: texts(fields.task_ids).filter(id => run.tasks.some(task => task.id === id)),
         message: text(fields.message),
       }
     })
 
-    if (items.length === 0 || items.some(item => item.team === undefined || item.ids.length === 0 || item.message === '')) {
-      return { deny: 'Each item needs a build team (' + build.map(team => team.name).join(', ') + '), task ids of this run and a message.' }
+    if (items.length === 0 || items.some(item => item.team === undefined || item.message === '' || (writes(item.team) && item.ids.length === 0))) {
+      return { deny: 'Each item needs a team of your stage (' + teams.map(team => team.name).join(', ') + '), a message, and for a team that writes, task ids of this run.' }
     }
 
-    const named = [...new Set(items.flatMap(item => item.ids))]
-    // The review's quick fixes get one round more than the build had.
-    const isReviewed = run.phase === 'review'
-    const most = run.maxRounds + (isReviewed ? 1 : 0)
-    const spent = named.filter(id => (run.tasks.find(task => task.id === id)?.rounds ?? 0) >= most)
+    // The latest agents of a team that reads: those it was last dispatched with.
+    const readersOf = (team: Team): Worker[] => {
+      const mine = run.workers.filter(worker => worker.team === team.name && worker.id !== '')
+      const last = Math.max(0, ...mine.map(worker => worker.pass))
 
-    if (spent.length > 0) {
-      return {
-        deny:
-          spent.join(', ') + ' used ' + plural(most, 'round') + ' of feedback, the most a task gets. ' +
-          (isReviewed ? 'Leave what is left to fix there to the design lead: say so in your final report.' : 'Escalate, then mark the task blocked if the answer does not unblock it.'),
-      }
+      return mine.filter(worker => worker.pass === last)
+    }
+    const unread = items.filter(item => item.team !== undefined && !writes(item.team) && readersOf(item.team).length === 0).map(item => item.team?.name ?? '')
+
+    if (unread.length > 0) {
+      return { deny: unread.join(', ') + ' has no agent to wake: dispatch it first.' }
     }
 
-    await mutate($, held => withTasks(held, named, task => ({ ...task, rounds: task.rounds + 1 })))
+    // A count of the rounds each task took, for the board; nothing caps it.
+    const named = [...new Set(items.flatMap(item => (item.team !== undefined && writes(item.team) ? item.ids : [])))]
+
+    await mutate($, current => withTasks(current, named, task => ({ ...task, rounds: task.rounds + 1 })))
 
     const spec = await readSpec($, run)
     let made = 0
+
+    /** Wakes one agent with the message, or starts a new one in its place when it cannot be woken. */
+    const woken = async (team: Team, worker: Worker, ids: readonly string[], message: string, fresh: () => Promise<string>): Promise<string> => {
+      const waiting = waitReport($, worker.id)
+      const said = 'From the orchestrator' + (ids.length === 0 ? '' : ', on ' + ids.join(', ')) + ':\n\n' + message + '\n\nFix it, then report again as before.'
+
+      if (!(await wake(worker.id, said))) {
+        reportWaiters.delete(worker.id)
+        awaited.delete(worker.id)
+
+        return fresh()
+      }
+
+      const given = await tell($, run.id, worker.label, [['Message', said]])
+
+      await mutate($, (current, at) =>
+        logged(
+          {
+            ...withSide(current, team.name, ids, 'working'),
+            workers: current.workers.map(item => (item.id === worker.id ? { ...item, status: 'running', endedAt: null, runs: item.runs + 1, pass: pass.id } : item)),
+          },
+          at,
+          'feedback to ' + worker.label + (ids.length === 0 ? '' : ' on ' + ids.join(', ')),
+          given,
+        ),
+      )
+
+      const report = await held($, waiting)
+
+      await mutate($, current => withSide(current, team.name, ids, sideAfter(report)))
+
+      return reportBlock(worker.label, ids, report)
+    }
+
     const reports = await Promise.all(
       items.flatMap(item => {
         const team = item.team
@@ -1698,12 +2578,26 @@ export const register: Register = on => {
           return []
         }
 
+        if (!writes(team)) {
+          const input = inputOf(run, pass)
+
+          return readersOf(team).map(worker =>
+            woken(team, worker, [], item.message, () => {
+              made += 1
+
+              const label = team.name + '-' + (run.workers.filter(other => other.team === team.name).length + made)
+
+              return runAgent($, seat, team, label, [], stageBrief(run, spec, stage, null, input, item.message))
+            }),
+          )
+        }
+
         // The agent that last held each task, and the tasks it is woken for.
         const holders = new Map<string, string[]>()
         const orphans: string[] = []
 
         for (const id of item.ids) {
-          const holder = run.workers.findLast(worker => worker.team === team.name && worker.taskIds.includes(id))
+          const holder = run.workers.findLast(worker => worker.team === team.name && worker.id !== '' && worker.taskIds.includes(id))
 
           if (holder === undefined) {
             orphans.push(id)
@@ -1718,133 +2612,47 @@ export const register: Register = on => {
           const tasks = run.tasks.filter(task => ids.includes(task.id))
           const label = team.name + '-' + (run.workers.filter(worker => worker.team === team.name).length + made)
 
-          return runWorker(
+          return runAgent(
             $,
-            run,
+            seat,
             team,
             label,
-            tasks,
+            ids,
             workerBrief(run, spec, team, label, tasks) + '\n\n---\n\nAnother agent already worked on these tasks; its files are in place. The orchestrator asks for this fix:\n\n' + item.message,
           )
         }
 
-        const woken = [...holders].map(async ([agentId, ids]): Promise<string> => {
-          const label = run.workers.find(worker => worker.id === agentId)?.label ?? agentId
-          const waiting = waitReport($, agentId)
-          const said = 'From the orchestrator, on ' + ids.join(', ') + ':\n\n' + item.message + '\n\nFix it, then report again as before.'
-          const isDelivered = await wake(agentId, said)
+        const wakes = [...holders].map(([agentId, ids]) => {
+          const worker = run.workers.find(other => other.id === agentId) as Worker
 
-          if (!isDelivered) {
-            reportWaiters.delete(agentId)
-            awaited.delete(agentId)
-
-            // An agent that cannot be woken is replaced by a new one.
-            return fresh(ids)
-          }
-
-          const given = await tell($, run.id, label, [['Message', said]])
-
-          await mutate($, (held, at) =>
-            logged(
-              {
-                ...withSide(held, team.name, ids, 'working'),
-                workers: held.workers.map(worker => (worker.id === agentId ? { ...worker, status: 'running', endedAt: null, runs: worker.runs + 1 } : worker)),
-              },
-              at,
-              'feedback to ' + label + ' on ' + ids.join(', '),
-              given,
-            ),
-          )
-
-          const report = await held($, waiting)
-
-          await mutate($, current => withSide(current, team.name, ids, sideAfter(report)))
-
-          return reportBlock(label, ids, report)
+          return woken(team, worker, ids, item.message, () => fresh(ids))
         })
 
-        return orphans.length === 0 ? woken : [...woken, fresh(orphans)]
+        return orphans.length === 0 ? wakes : [...wakes, fresh(orphans)]
       }),
     )
 
     return { result: reports.join('\n\n') }
   })
 
-  on('tool.call', { tool: 'mcp__atelier__run_tests' }, async ($, e) => {
-    const input = e as unknown as Record<string, unknown>
-    const run = await runOf($, e.agentId)
-
-    if (typeof run === 'string') {
-      return { deny: run }
-    }
-
-    const task = run.tasks.find(item => item.id === text(input.task_id))
-    const scoped = task === undefined ? null : testsOf(task)
-    const jobs = scoped ?? suite()
-
-    if (jobs.length === 0) {
-      return { result: 'No test command is known for this project (' + CONFIG_PATH + ', test.command). Ask which command runs the tests with mcp__atelier__escalate; the lead can have it written to that file, which is read again at each run.' }
-    }
-
-    await mutate($, (held, at) => logged(held, at, 'running: ' + jobs.map(job => job.command).join(' ; ')))
-
-    // One after the other: two suites at once may fight over a build folder or a port.
-    const ran: { command: string; exitCode: number | null; output: string }[] = []
-
-    for (const job of jobs) {
-      try {
-        const done = await $.process.run(['sh', '-c', job.command], { timeoutMs: config.test.timeoutSeconds * 1000 })
-
-        ran.push({ command: job.command, exitCode: done.exitCode, output: [done.stdout, done.stderr].filter(part => part.trim() !== '').join('\n') })
-      } catch (error) {
-        ran.push({ command: job.command, exitCode: null, output: 'The command did not finish within ' + config.test.timeoutSeconds + ' s, or could not start: ' + (error instanceof Error ? error.message : String(error)) })
-      }
-    }
-
-    const failed = ran.find(one => one.exitCode !== 0)
-    const exitCode = failed === undefined ? 0 : failed.exitCode
-    // A green suite settles every task it ran; a red one is the
-    // orchestrator's to read, task by task.
-    const settled = scoped !== null && task !== undefined ? [task.id] : exitCode === 0 ? run.tasks.map(item => item.id) : []
-    const verdict: Verdict = exitCode === 0 ? 'green' : 'red'
-
-    await mutate($, (held, at) =>
-      logged(
-        { ...withTasks(held, settled, item => ({ ...item, verdict })), tests: { at, command: ran.map(one => one.command).join(' ; '), exitCode, taskId: scoped !== null && task !== undefined ? task.id : null } },
-        at,
-        'tests ' + (exitCode === 0 ? 'passed' : exitCode === null ? 'did not finish' : 'failed (exit ' + exitCode + ')'),
-      ),
-    )
-
-    return {
-      result: [
-        exitCode === 0
-          ? (scoped !== null && task !== undefined ? task.id + ' is marked green.' : 'Every task is marked green.')
-          : scoped !== null && task !== undefined
-            ? task.id + ' is marked red.'
-            : 'Mark each task red or green with mcp__atelier__mark from what follows.',
-        ...ran.flatMap(one => ['', 'Command: ' + one.command, 'Exit code: ' + (one.exitCode ?? 'none'), '', tail(one.output, Math.round(12_000 / ran.length))]),
-      ].join('\n'),
-    }
-  })
-
   on('tool.call', { tool: 'mcp__atelier__mark' }, async ($, e) => {
     const input = e as unknown as Record<string, unknown>
-    const run = await runOf($, e.agentId)
+    const seat = await seatOf($, e.agentId)
 
-    if (typeof run === 'string') {
-      return { deny: run }
+    if (typeof seat === 'string') {
+      return { deny: seat }
     }
 
+    const { run } = seat
     const id = text(input.task_id)
     const verdict = text(input.verdict)
 
     if (!run.tasks.some(task => task.id === id) || (verdict !== 'green' && verdict !== 'red' && verdict !== 'blocked')) {
-      return { deny: 'mark needs a task of this run (' + run.tasks.map(task => task.id).join(', ') + ') and a verdict: green, red or blocked.' }
+      return { deny: 'mark needs a task of this run (' + (run.tasks.map(task => task.id).join(', ') || 'none') + ') and a verdict: green, red or blocked.' }
     }
 
-    await mutate($, (held, at) =>
-      logged(withTasks(held, [id], task => ({ ...task, verdict, note: text(input.note) })), at, id + ' marked ' + verdict),
+    await mutate($, (current, at) =>
+      logged(withTasks(current, [id], task => ({ ...task, verdict, note: text(input.note) })), at, id + ' marked ' + verdict),
     )
 
     return { result: id + ' is ' + verdict + ' on the board.' }
@@ -1852,27 +2660,25 @@ export const register: Register = on => {
 
   on('tool.call', { tool: 'mcp__atelier__escalate' }, async ($, e) => {
     const input = e as unknown as Record<string, unknown>
-    const run = await runOf($, e.agentId)
+    const seat = await seatOf($, e.agentId)
 
-    if (typeof run === 'string') {
-      return { deny: run }
+    if (typeof seat === 'string') {
+      return { deny: seat }
     }
 
+    const { run, pass, stage } = seat
     const question = text(input.question)
 
     if (question === '') {
       return { deny: 'escalate needs a question.' }
     }
 
-    const id = 'q' + (run.questions.length + 1)
+    const id = await addQuestion($, { text: question, about: 'escalate', pass: pass.id })
     const answered = new Promise<string>(resolve => answerWaiters.set(id, resolve))
-
-    const asked = 'The orchestrator of run ' + run.id + ' has a question (' + id + ') and waits on the answer:\n\n' + question + '\n\nAnswer it yourself only if the spec or the person already settled it; otherwise ask the person. Then call mcp__atelier__answer with question_id "' + id + '".'
+    const asked = 'The ' + stage.name + ' orchestrator of run ' + run.id + ' has a question (' + id + ') and waits on the answer:\n\n' + question + '\n\nAnswer it yourself only if the spec or the person already settled it; otherwise ask the person. Then call mcp__atelier__answer with question_id "' + id + '".'
     const given = await tell($, run.id, id, [['Message to the design lead', asked]])
 
-    await mutate($, (held, at) =>
-      logged({ ...held, questions: [...held.questions, { id, text: question, askedAt: at, answer: null }] }, at, id + ' asked: ' + question.slice(0, 120), given),
-    )
+    await mutate($, (current, at) => logged(current, at, id + ' asked: ' + question.slice(0, 120), given))
 
     // A turn of the lead's own, once the session is idle; the orchestrator
     // waits on the answer meanwhile.
@@ -1881,113 +2687,6 @@ export const register: Register = on => {
     return { result: 'Answer to ' + id + ': ' + (await held($, answered)) }
   })
 
-  on('tool.call', { tool: 'mcp__atelier__review' }, async ($, e) => {
-    const input = e as unknown as Record<string, unknown>
-    const run = await runOf($, e.agentId)
-
-    if (typeof run === 'string') {
-      return { deny: run }
-    }
-
-    if (run.phase !== 'build') {
-      return { deny: 'The review of this run has already started.' }
-    }
-
-    const summary = text(input.summary)
-    const isLight = text(input.depth) === 'light'
-    const spec = await readSpec($, run)
-    // One agent per angle of a team, or as many as its bound where it has none.
-    const plans = teamsAt(config, 'review').flatMap(team => {
-      const count = isLight ? team.min : team.max
-
-      return team.angles.length > 0
-        ? team.angles.slice(0, count).map((angle): { team: Team; angle: Angle | null; label: string } => ({ team, angle, label: team.name + ':' + angle.name }))
-        : Array.from({ length: count }, (_, index) => ({ team, angle: null, label: team.name + (count > 1 ? '-' + (index + 1) : '') }))
-    })
-
-    await mutate($, (held, at) => logged({ ...held, phase: plans.length === 0 ? 'done' : 'review' }, at, (isLight ? 'light' : 'full') + ' review started'))
-
-    if (plans.length === 0) {
-      return { result: 'No review team runs at this depth. End now with your final report: it goes to the design lead.' }
-    }
-
-    // Started as the main conversation's own agents. Each sorts its report in
-    // two: the quick fixes are this call's to return, the rest is the lead's.
-    const reading = await Promise.all(
-      plans.map(async plan => {
-        const brief = reviewerBrief(run, spec, plan.angle, summary)
-        const started = await startAgent({
-          type: 'atelier:' + agentName(plan.team),
-          description: 'atelier ' + plan.label + ' (' + run.id + ')',
-          prompt: brief,
-        })
-        const agentId = started.agentId
-        const waiting = agentId === undefined ? undefined : waitReport($, agentId)
-        const given = agentId === undefined ? undefined : await tell($, run.id, plan.label, [['Instructions', teamPrompt(plan.team)], ['Message', brief]])
-
-        await mutate($, (held, at) =>
-          agentId === undefined
-            ? logged({ ...held, reviews: [...held.reviews, { label: plan.label, status: 'failed', text: 'did not start: ' + started.deny }] }, at, plan.label + ' did not start')
-            : logged({ ...held, workers: [...held.workers, { id: agentId, team: plan.team.name, stage: 'review', label: plan.label, taskIds: [], status: 'running', startedAt: at, endedAt: null, runs: 1 }] }, at, plan.label + ' started', given),
-        )
-
-        return agentId === undefined || waiting === undefined ? null : { agentId, label: plan.label, waiting }
-      }),
-    )
-
-    await Promise.all(
-      reading.map(async reviewer => {
-        if (reviewer === null || (await held($, reviewer.waiting)).status !== 'timeout') {
-          return
-        }
-
-        // A reviewer that does not report in time holds nobody up: it is read as silent.
-        await mutate($, (current, at) =>
-          logged(
-            {
-              ...current,
-              workers: current.workers.map(worker => (worker.id === reviewer.agentId ? { ...worker, status: 'failed', endedAt: at } : worker)),
-              reviews: [...current.reviews, { label: reviewer.label, status: 'timeout', text: '' }],
-            },
-            at,
-            reviewer.label + ' did not report in ' + config.agentTimeoutMinutes + ' minutes',
-          ),
-        )
-      }),
-    )
-
-    const reviewed = await runNow($)
-
-    if (reviewed === null || reviewed.id !== run.id || reviewed.phase !== 'review') {
-      return { result: STOPPED }
-    }
-
-    const fixes = quickFixes(reviewed)
-    const count = plural(plans.length, 'reviewer')
-
-    // With no quick fix to make, or nobody left to have them made, the reviews are the lead's at once.
-    if (fixes.length === 0 || !reviewed.workers.some(worker => worker.stage === 'orchestrator' && worker.status === 'running')) {
-      await deliverReviews($)
-
-      return { result: count + ' read the result and asked for no quick fix; their reports went to the design lead. End now with your final report: what was built, the rounds it took, what is left open.' }
-    }
-
-    const asked = [
-      count + ' read the result. What takes a decision is kept for the design lead; what follows are the quick fixes they ask for, yours to have made. Send each to the team it belongs to with mcp__atelier__feedback (the review gives each task one round more), run the tests again, then end with your final report: each quick fix as made or left, with why. It goes to the design lead with the reviews.',
-      ...fixes.map(part => '### ' + part.label + '\n\n' + tail(part.quick, 8000)),
-    ].join('\n\n')
-    const given = await tell($, run.id, 'quick-fixes', [['Quick fixes for the orchestrator', asked]])
-
-    await mutate($, (current, at) => logged(current, at, 'quick fixes of ' + fixes.map(part => part.label).join(', ') + ' handed to the orchestrator', given))
-
-    return { result: asked }
-  })
-
-  // A report of the run's agents never goes where the engine would send it:
-  // a build team's goes to the orchestrator's waiting call, and so does a
-  // reviewer's, to be sorted: its quick fixes for the orchestrator, the rest
-  // kept for the lead's one message. The orchestrator's own goes to the lead,
-  // inside that message when it ends on the quick fixes of the review.
   on('agent.report', async ($, e, next) => {
     const run = await read($, runAtom)
     const worker = run?.workers.find(item => item.id === e.agentId)
@@ -2007,32 +2706,56 @@ export const register: Register = on => {
     }
 
     const said = e.text.trim() === '' ? undefined : await tell($, run.id, worker.label + '-report', [['Report of ' + worker.label, e.text]])
+    const isOrchestrator = worker.team === 'orchestrator'
+    const mode = run.stages.find(stage => stage.name === worker.stage)?.mode
 
-    await mutate($, (held, at) =>
-      logged(
+    await mutate($, (current, at) => {
+      const reported = logged(
         {
-          ...held,
-          workers: held.workers.map(item => (item.id === e.agentId ? { ...item, status, endedAt: at } : item)),
-          // A report that comes after its reviewer was given up on takes the place of the silence.
-          reviews:
-            worker.stage === 'review'
-              ? [...held.reviews.filter(review => !(review.label === worker.label && review.status === 'timeout')), { label: worker.label, status: e.status, text: e.text }]
-              : held.reviews,
-          // An orchestrator that ends before the review leaves the run with nobody to drive it.
-          phase: worker.stage === 'orchestrator' && held.phase === 'build' ? 'stopped' : held.phase,
+          ...current,
+          workers: current.workers.map(item =>
+            item.id === e.agentId
+              ? // At a stage with no orchestrator the report is the agent's part of the stage's; a late one takes the place of the silence.
+                { ...item, status, endedAt: at, report: mode === 'parallel' ? cutEnd(e.text.trim(), REPORT_LIMIT) : item.report }
+              : item,
+          ),
         },
         at,
         worker.label + ' ' + (e.status === 'completed' ? 'reported' : e.status),
         said,
-      ),
-    )
+      )
+      const pass = current.passes.at(-1)
+      const stage = current.stages.find(item => item.name === worker.stage)
+
+      // An orchestrator's report is its stage's, and closes it.
+      if (!isOrchestrator || current.phase !== 'running' || pass === undefined || stage === undefined || pass.id !== worker.pass || pass.state !== 'working') {
+        return reported
+      }
+
+      if (e.status !== 'completed' || e.text.trim() === '') {
+        return withPass(reported, pass.id, item => ({ ...item, state: 'closed', verdict: 'stop', endedAt: at, outcome: 'ended without a report from its orchestrator' + (e.status === 'completed' ? '' : ' (' + e.status + ')') }))
+      }
+
+      const parts = partsOf(stage, e.text)
+      const verdict = stage.sendsBack !== null && parts.fix !== '' ? 'fail' : 'pass'
+
+      return withPass(reported, pass.id, item => ({
+        ...item,
+        state: 'closed',
+        verdict,
+        endedAt: at,
+        report: cutEnd(parts.report, REPORT_LIMIT),
+        fix: cutEnd(parts.fix, REPORT_LIMIT),
+        decide: cutEnd(parts.decide, REPORT_LIMIT),
+        outcome: verdict === 'fail' ? 'found what is to fix' : 'passed',
+      }))
+    })
 
     // An agent that ends has usually left files behind it.
     void refreshChanges($).catch(() => undefined)
 
-    if (worker.stage === 'orchestrator') {
-      // Ended on the review's quick fixes: its report on them goes with the reviews.
-      return run.phase === 'review' && (await deliverReviews($, e.text)) ? { consumed: 'atelier hands this report to the design lead with the reviews' } : next(e)
+    if (isOrchestrator) {
+      return { consumed: 'atelier takes this report as the ' + worker.stage + ' stage\'s: the stages after it are given it, and the run\'s last message carries it to the design lead' }
     }
 
     const resolve = reportWaiters.get(e.agentId)
@@ -2042,22 +2765,18 @@ export const register: Register = on => {
       resolve({ status: e.status, text: e.text })
     }
 
-    if (worker.stage === 'review') {
-      // No review call waits on it (the mod was reloaded meanwhile): the reviews go to the lead as they are.
-      if (resolve === undefined && worker.status === 'running') {
-        await deliverReviews($)
-      }
-
-      return { consumed: 'atelier hands the reviews to the design lead in one message' }
+    return {
+      consumed:
+        mode === 'parallel'
+          ? 'atelier gathers the reports of the ' + worker.stage + ' stage, and the run\'s last message carries them to the design lead'
+          : 'atelier hands this report to the orchestrator of its stage',
     }
-
-    return { consumed: 'atelier hands this report to the orchestrator of the run' }
   }).catch(($, e, next) => next(e))
 
-  // An agent of a design team the lead dispatched: held to its team's max at
-  // once, and shown on the board while it reads.
+  // An agent of a team of the lead's stage the lead dispatched: held to its
+  // team's max at once, and shown on the board while it works.
   on('agent.spawn', { subagentType: /^atelier:/ }, async ($, e, next) => {
-    const team = teamsAt(config, 'design').find(item => 'atelier:' + agentName(item) === e.subagentType)
+    const team = leadTeamsOf(config).find(item => 'atelier:' + agentName(item) === e.subagentType)
 
     if (team === undefined) {
       return next(e)
@@ -2074,7 +2793,7 @@ export const register: Register = on => {
 
     if (agentId !== undefined) {
       const at = await $.clock.now()
-      const agent: Worker = { id: agentId, team: team.name, stage: 'design', label: e.description || agentName(team), taskIds: [], status: 'running', startedAt: at, endedAt: null, runs: 1 }
+      const agent = workerOf({ id: agentId, team: team.name, stage: team.stage, label: e.description || agentName(team), pass: 0 }, at)
 
       await update($, designAtom, list => [...list, agent].slice(-20))
       void publish($)
@@ -2125,9 +2844,10 @@ export const register: Register = on => {
     }
 
     const run = await read($, runAtom)
-    const stage = run?.workers.find(worker => worker.id === e.agentId)?.stage
+    const team = run?.workers.find(worker => worker.id === e.agentId)?.team
 
-    return stage === 'build' || stage === 'review'
+    // Every agent of a run but the orchestrators: the teams of every stage alike.
+    return team !== undefined && team !== 'orchestrator'
       ? { isDelivered: false as const, reason: 'atelier: agents of a run do not message each other. Put what you have to say in your report.' }
       : next(e)
   }).catch(($, e, next) =>
@@ -2153,14 +2873,16 @@ export const register: Register = on => {
     const focus = await read($, focusAtom)
     const design = await read($, designAtom)
     const { Box, Text } = $.ui.resolve(e)
-    const now = STEPS.indexOf(stepOf(run))
+    const steps = stepsOf(run, config.stages)
+    const now = stepOf(run, steps)
     const isStopped = run?.phase === 'stopped'
     const isOver = run?.phase === 'done'
+    const back = returnOf(run)
     const tasks = run?.tasks ?? []
     const green = tasks.filter(task => task.verdict === 'green').length
     const failing = tasks.filter(task => columnOf(task) === 'failing').length
     const blocked = tasks.filter(task => task.verdict === 'blocked').length
-    const running = run?.workers.filter(worker => worker.status === 'running' && worker.stage !== 'orchestrator').length ?? 0
+    const running = run?.workers.filter(worker => worker.status === 'running' && worker.team !== 'orchestrator').length ?? 0
     const reading = design.filter(agent => agent.status === 'running').length
     const waiting = run?.questions.filter(question => question.answer === null).length ?? 0
     const filled = tasks.length === 0 ? 0 : Math.round((10 * green) / tasks.length)
@@ -2178,7 +2900,7 @@ export const register: Register = on => {
           {focus === null ? <Text dimColor>no subject yet</Text> : <Text bold>{subjectOf(focus)}</Text>}
         </Text>
         <Text wrap="truncate-end">
-          {STEPS.map((step, index) => (
+          {steps.map((step, index) => (
             <Text key={step}>
               {index > 0 && <Text dimColor>{' ─ '}</Text>}
               {index < now || isOver ? (
@@ -2192,7 +2914,9 @@ export const register: Register = on => {
               )}
             </Text>
           ))}
-          {run !== null && (
+          {/* A return under way: the stage that sent the run back, and how many times. */}
+          {back !== undefined && <Text color="warning">{'   ↺ ' + returnLine(back)}</Text>}
+          {run !== null && tasks.length > 0 && (
             <Text>
               <Text dimColor>{'   '}</Text>
               <Text color="success">{'▰'.repeat(filled)}</Text>
@@ -2202,6 +2926,8 @@ export const register: Register = on => {
               {running > 0 && <Text dimColor>{' · ' + plural(running, 'agent') + ' at work'}</Text>}
             </Text>
           )}
+          {/* A run with no task has none to count, only its agents. */}
+          {run !== null && tasks.length === 0 && running > 0 && <Text dimColor>{'   ' + plural(running, 'agent') + ' at work'}</Text>}
           {reading > 0 && <Text dimColor>{' · ' + plural(reading, 'agent') + ' on the design'}</Text>}
           {waiting > 0 && <Text color="warning" bold>{' · ' + plural(waiting, 'question') + ' for you'}</Text>}
         </Text>
