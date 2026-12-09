@@ -61,8 +61,9 @@ an approach, weighing trade-offs, writing or reviewing a plan or spec) or
 implementation (`impl`), and sets the effort of the main loop to match: low for
 discussion, xhigh for design, high for implementation. The main loop keeps one
 model throughout; only its effort changes. On implementation it also asks the
-main model to plan, hand the code changes to an implementer agent running on a
-second model, and review the result. The code is in
+main model to direct the work without reading the code: it briefs an
+implementer agent running on a second model, which finds and reads the code
+itself, and goes by that agent's report. The code is in
 [`mods/effort-router`](mods/effort-router).
 
 <p align="center"><img src="mods/effort-router/assets/router.svg" alt="Railway diagram of effort-router. A message either takes a bypass (a pinned mode, or a bare approval while in impl) or stops at the classifier, which sets a switch to one of three lines: the chat line, where the main loop runs at low effort, the design line, where it runs at xhigh effort, or the impl line, where it runs at high effort and hands the change to an implementer agent on a siding. An unsure answer, a timeout or a failure leaves the switch where it was. A board at the bottom shows the band above the prompt." width="100%"></p>
@@ -90,11 +91,15 @@ second model, and review the result. The code is in
    does an effort you raised past high (`/effort xhigh`, ultrathink); a
    session at high runs at xhigh in `design`.
 6. Only in `impl`, with `delegate` on, the message gets a note telling the main
-   model to act as orchestrator: settle a plan, hand the code changes to the
+   model to act as orchestrator and keep the code out of its own context,
+   which it pays for again on every request. It briefs the
    `effort-router:implementer` agent (on `sub_model` at `impl_sub_effort`,
-   opus at high effort by default, unless the call names another effort), then
-   review the diff and run the checks. A change of a few lines it has already
-   located it may make itself.
+   opus at high effort by default, unless the call names another effort) the
+   way you would brief it: the goal, what done looks like, the constraints and
+   how to verify, not the edits. The implementer finds and reads the code
+   itself. Afterwards the main model goes by the implementer's report and
+   looks at the diff only where the report leaves a doubt. An edit of a line
+   or two in code already in the conversation it may make itself.
 
 ### Commands
 

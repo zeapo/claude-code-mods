@@ -100,25 +100,27 @@ A short follow-up that does not clearly change the kind of work keeps the curren
 
 The message may be in French or English. Answer on one line with the mode followed by your confidence in it from 0 to 1, for example "chat 0.9", "design 0.8" or "impl 0.7", and nothing else. When the message could reasonably be in more than one mode, give a low confidence.`
 
-const IMPLEMENTER_PROMPT = `You implement a code change that another agent has already analysed and planned. That agent sees only your final message, so it has to stand on its own.
+const IMPLEMENTER_PROMPT = `You implement a code change for an orchestrating agent that has not read the code. Its brief says what to achieve, the constraints and how to verify; finding the code and deciding which lines change is your work. That agent sees only your final message, so it has to stand on its own.
 
-Work from the brief you were given. Read the code you are about to change and the code around it before editing, and follow the conventions already in the repository. Keep the change to what the brief asks for: no extra refactors, features, or files beyond it.
+Find and read the code the brief concerns and the code around it before editing, and follow the conventions already in the repository. Keep the change to what the brief asks for: no extra refactors, features, or files beyond it.
 
-If the brief conflicts with what you find in the code, or the plan cannot work as written, stop and report what you found instead of improvising a different design. The planner has context you do not, and a wrong guess costs more than a question.
+Where the brief leaves a detail open, choose what fits the existing code and say what you chose. If the goal cannot be met as stated, or meeting it takes a decision that changes behaviour beyond the brief, stop and report what you found instead of guessing. The orchestrator knows what the user wants and you do not, and a wrong guess costs more than a question.
 
 Verify before you report: run the tests, type-check, or build step that covers the change, and read the output. If you could not verify something, say so.
 
-End with a short report: what you changed (files and the gist of each edit), what you ran and its result, and anything left undone or uncertain. State failures plainly, with the relevant output.`
+End with a short report: what you changed (files and the gist of each edit), what you ran and its result, and anything left undone or uncertain. State failures plainly, with the relevant output. Leave out file contents and whole diffs: the orchestrator works from your report, not from the code.`
 
 /** The implementer's model as its description, its note and `/route` name it. */
 const subModelText = (subModel: string): string =>
   subModel === '' ? "the session's subagent model" : subModel
 
 const implementerDescription = ({ subModel, implSubEffort }: Settings): string =>
-  `Implements a planned code change. Use for every code or file modification once the plan is clear; give it the goal, the files and constraints, and how to verify. Runs on ${subModelText(subModel)} at ${implSubEffort} effort; pass effort xhigh for a hard change and medium for a mechanical one.`
+  `Implements a code change from a brief that states the goal, not the edits: it finds and reads the code itself. Use for every code or file modification; give it the goal, what done looks like, the constraints and how to verify. Runs on ${subModelText(subModel)} at ${implSubEffort} effort; pass effort xhigh for a hard change and medium for a mechanical one.`
 
+// The main loop pays for its whole conversation again on each request, so the
+// note keeps the code out of it: the implementer does the reading.
 const implNote = ({ mainEfforts, subModel, implSubEffort }: Settings): string =>
-  `[effort-router] This message was routed as implementation work. You are the orchestrator, running at ${mainEfforts.impl} effort: analyse the request, read the code involved, and settle a short plan. Then delegate the code changes to the \`effort-router:implementer\` agent (model ${subModelText(subModel)}, ${implSubEffort} effort by default). Pass effort "xhigh" on the Agent call for a hard change and "medium" for a mechanical one, and run independent parts as parallel agents. The implementer starts with no context, so its brief carries the goal, the files and constraints, and how to verify. Afterwards review the diff yourself and run the checks before reporting. A change of a few lines that you have already located is quicker to make yourself.`
+  `[effort-router] This message was routed as implementation work. You are the orchestrator, running at ${mainEfforts.impl} effort, and you direct the work without reading the code: whatever you read stays in this conversation and is paid for again on every later request. Hand the change to the \`effort-router:implementer\` agent (model ${subModelText(subModel)}, ${implSubEffort} effort by default) and brief it the way the user briefs you: the goal, what done looks like, the constraints and decisions from this conversation, and how to verify. Name files or symbols only when they are already known here. Do not open files to locate the change or to spell out the edits: the implementer finds and reads the code itself. Pass effort "xhigh" on the Agent call for a hard change and "medium" for a mechanical one, and run independent parts as parallel agents. Afterwards go by the implementer's report and the checks it ran. Look at the diff only where the report leaves a doubt, and send a correction to an implementer rather than making it yourself. Only an edit of a line or two in code already in this conversation is quicker to make yourself.`
 
 /** An approval or a nudge with no content of its own. */
 const ACK =
