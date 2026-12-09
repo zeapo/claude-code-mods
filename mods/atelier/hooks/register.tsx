@@ -1,17 +1,18 @@
 import { atom, read, update } from 'claude-code'
 import type { Hook, Register } from 'claude-code'
 
-import type { Focus, Pass, Phase, Run, SendsBack, Side, StageDef, Task, Worker } from '../types'
-import { ago, columnOf, renderBoard, returnLine, returnOf, stepOf, stepsOf } from './board'
+import type { Focus, Layer, Pass, Phase, Run, SendsBack, Side, StageDef, Task, Worker } from '../types'
+import { ago, belowOf, columnOf, renderBoard, returnLine, returnOf, stepOf, stepsOf } from './board'
 import { GLOBAL_TEMPLATE, portable, DEFAULT_CONFIG, agentName, commandsOf, leadTeamsOf, parseConfig, runStagesOf, taskTeamsOf, teamsAt, template, testCommandsOf, writes } from './config'
 import type { Angle, Config, Team } from './config'
 import { detect, isRead, isSkipped } from './detect'
 import { parseDiff } from './diff'
 import type { Changes } from './diff'
 import type { Toolchain } from './detect'
-import { ownerOf, relativeTo } from './globs'
+import { normalize, ownerOf, relativeTo } from './globs'
 import type { Zone } from './globs'
-import { backMessage, cutEnd, endMessage, inputOf, leadBrief, leadReminder, orchestratorBrief, orchestratorPrompt, partsOf, sortReport, stageBrief, teamPrompt, testersOf, whereOf, workerBrief } from './prompts'
+import { backMessage, cutEnd, endMessage, inputOf, layerText, leadBrief, leadReminder, orchestratorBrief, orchestratorPrompt, partsOf, sortReport, stageBrief, teamPrompt, testersOf, whereOf, workerBrief } from './prompts'
+import type { Committed, Spec } from './prompts'
 
 /** The engine interface, as every hook is handed it. */
 type Api = Parameters<Hook<'session.start'>>[0]
@@ -29,36 +30,59 @@ const REPORT_LIMIT = 20_000
 /** What a team's agent ended with, or that it did not report in time. */
 type Report = { status: 'completed' | 'failed' | 'stopped' | 'timeout'; text: string }
 
-/** An agent the mod asks for, and what came of it. */
-type SpawnAsk = { type: string; description: string; prompt: string }
+/** An agent the mod asks for, and what came of it. cwd: the folder it works in, absolute; empty for the session's. */
+type SpawnAsk = { type: string; description: string; prompt: string; cwd: string }
 type Started = { agentId: string; deny?: undefined } | { deny: string; agentId?: undefined }
 
 const enabledAtom = atom({ plugin: 'atelier', key: 'enabled' } as const, false)
 const briefedAtom = atom({ plugin: 'atelier', key: 'briefed' } as const, false)
 const focusAtom = atom({ plugin: 'atelier', key: 'focus' } as const, null as Focus | null)
-const runAtom = atom({ plugin: 'atelier', key: 'run' } as const, null as Run | null)
+const runsAtom = atom({ plugin: 'atelier', key: 'runs' } as const, [] as Run[])
+// The one run 0.2.0 and the first 0.3.0 stored: moved into runs as the mod loads.
+const oldRunAtom = atom({ plugin: 'atelier', key: 'run' } as const, null as Run | null)
+const askedAtom = atom({ plugin: 'atelier', key: 'asked' } as const, 0)
 const designAtom = atom({ plugin: 'atelier', key: 'design' } as const, [] as Worker[])
+const stackAtom = atom({ plugin: 'atelier', key: 'stack' } as const, [] as Layer[])
 
-// What a tool call of an orchestrator waits on. They live in this copy of
-// the module: a reload of the mod mid-run loses them, and the call then
-// answers at its timeout. The engine itself waits on nothing of the kind:
-// see advance.
-const reportWaiters = new Map<string, (report: Report) => void>()
+// How many runs that ended the session keeps, for the board and the status.
+const ENDED_KEPT = 8
+// How many runs under way the band shows a row of steps for.
+const BAND_ROWS = 3
+
+// One start of a run at a time: two at once would each see room for one
+// more run, and could pick the same name for a new layer.
+let starting: Promise<unknown> = Promise.resolve()
+
+const oneAtATime = <T,>(work: () => Promise<T>): Promise<T> => {
+  const turn = starting.then(work, work)
+
+  starting = turn.catch(() => undefined)
+
+  return turn
+}
+
+// What a tool call of an orchestrator waits on, each with the run it is of.
+// They live in this copy of the module: a reload of the mod mid-run loses
+// them, and the call then answers at its timeout. The engine itself waits on
+// nothing of the kind: see advance.
+const reportWaiters = new Map<string, { run: string; resolve: (report: Report) => void }>()
 // The report each agent at work owes, for a second call that waits on the same agent.
 const awaited = new Map<string, Promise<Report>>()
-const answerWaiters = new Map<string, (answer: string) => void>()
-const spawnQueue: { ask: SpawnAsk; settle: (started: Started) => void }[] = []
+const answerWaiters = new Map<string, { run: string; resolve: (answer: string) => void }>()
+const spawnQueue: { run: string; ask: SpawnAsk; settle: (started: Started) => void }[] = []
 const registered = new Map<string, () => Promise<void>>()
 // Messages for the design lead, each a turn of its own once the session is idle.
 const outbox: string[] = []
 // Messages that wake an agent of a run for another round.
-const wakeQueue: { agentId: string; text: string; settle: (isDelivered: boolean) => void }[] = []
+const wakeQueue: { run: string; agentId: string; text: string; settle: (isDelivered: boolean) => void }[] = []
 // The passes whose command this copy of the module started. A command the
 // state shows at work that is not here was started by a copy a reload
 // replaced, and its result went with that copy: it runs again.
 const launched = new Set<string>()
-// One step of the engine at a time: see advance.
-let isAdvancing = false
+// The runs a step is being made for, and those whose agents are being
+// started or woken: one at a time for each run, the runs apart. See advance.
+const advancing = new Set<string>()
+const draining = new Set<string>()
 
 let config: Config = DEFAULT_CONFIG
 let configProblems: string[] = []
@@ -69,16 +93,39 @@ let globalInUse: { name: string; path: string } | null = null
 // What the last scan of the project found: its config where it has no file.
 let detected: Toolchain[] = []
 let publishing: Promise<void> = Promise.resolve()
-// What the run of changesOf changed since it started, as last read.
-let changes: Changes | null = null
-let changesOf = ''
-let isDiffing = false
+// What each run changed since it started, as last read, by run; and the runs being read.
+const changesOf = new Map<string, Changes>()
+const diffing = new Set<string>()
+// Each run's state.json as last written, so that one that did not change is not written again.
+const written = new Map<string, string>()
 // What agents were given, by run and file name: the files themselves are the run's.
 const told = new Map<string, string>()
 let toldCount = 0
 let isIgnoreWritten = false
 // The workflow editor's server, while one runs: stop ends its loop, and so the server.
 let editor: { stop: () => void } | null = null
+// The session's folder, absolute, as session.start names it, read again at
+// each one (a reload starts this copy's variables over, and fires it again).
+// The module's records, the config, the specs and the project's git are all
+// taken there: a hook raised for an agent that works in a folder of its own,
+// a worktree, resolves a relative path, a process's default folder and
+// $.session.cwd() against that agent's folder, so the module uses none of them.
+let sessionFolder = ''
+
+/** A path of the session's, absolute: a relative one is under the session's folder, '' and '.' are that folder. */
+const inSession = (path: string): string =>
+  path.startsWith('/') || sessionFolder === ''
+    ? path
+    : path === '' || path === '.'
+      ? sessionFolder
+      : sessionFolder.replace(/\/+$/, '') + '/' + path.replace(/^\.\//, '')
+
+/** Where a process of the module runs: in folder when one is named, else in the session's folder. */
+const runIn = (folder = ''): { cwd?: string } => {
+  const cwd = folder === '' ? sessionFolder : folder
+
+  return cwd === '' ? {} : { cwd }
+}
 
 const text = (value: unknown): string => (typeof value === 'string' ? value.trim() : '')
 
@@ -150,7 +197,7 @@ const scanProject = async ($: Api): Promise<Toolchain[]> => {
 
   for (let depth = 0; depth < 4 && level.length > 0; depth += 1) {
     const listings = await Promise.all(
-      level.slice(0, 200).map(async dir => ({ dir, listed: await $.fs.list(dir === '' ? '.' : dir).catch(() => []) })),
+      level.slice(0, 200).map(async dir => ({ dir, listed: await $.fs.list(inSession(dir === '' ? '.' : dir)).catch(() => []) })),
     )
 
     level = []
@@ -176,7 +223,7 @@ const scanProject = async ($: Api): Promise<Toolchain[]> => {
       .filter(isRead)
       .slice(0, 60)
       .map(async path => {
-        contents[path] = (await $.fs.read(path).catch(() => '')).slice(0, 200_000)
+        contents[path] = (await $.fs.read(inSession(path)).catch(() => '')).slice(0, 200_000)
       }),
   )
 
@@ -207,7 +254,7 @@ const globalDir = async ($: Api): Promise<string | null> => {
  */
 const repoKey = async ($: Api): Promise<string> => {
   try {
-    const found = await $.process.run(['git', 'rev-parse', '--path-format=absolute', '--git-common-dir'], { timeoutMs: 10_000 })
+    const found = await $.process.run(['git', 'rev-parse', '--path-format=absolute', '--git-common-dir'], { timeoutMs: 10_000, ...runIn() })
 
     if (found.exitCode === 0 && found.stdout.trim().startsWith('/')) {
       return found.stdout.trim()
@@ -216,7 +263,7 @@ const repoKey = async ($: Api): Promise<string> => {
     // No git here.
   }
 
-  return $.session.cwd()
+  return inSession('')
 }
 
 /** The global config chosen for this repository with /atelier use; default when none was. */
@@ -237,7 +284,7 @@ const loadConfig = async ($: Api, isScanning = true): Promise<void> => {
   let source: string | null = null
 
   try {
-    source = await $.fs.read(CONFIG_PATH)
+    source = await $.fs.read(inSession(CONFIG_PATH))
   } catch {
     source = null
   }
@@ -466,22 +513,30 @@ const registerAgents = async ($: Api): Promise<void> => {
   }
 }
 
-/** Wakes an agent with a message, from the session's timer as a spawn is: see drain. */
-const wake = (agentId: string, message: string): Promise<boolean> =>
+/** Wakes an agent of a run with a message, from the session's timer as a spawn is: see drain. */
+const wake = (runId: string, agentId: string, message: string): Promise<boolean> =>
   new Promise(settle => {
-    wakeQueue.push({ agentId, text: message, settle })
+    wakeQueue.push({ run: runId, agentId, text: message, settle })
   })
 
-/** Asks for an agent. The session's timer makes the spawn: see drain. */
-const startAgent = (ask: SpawnAsk): Promise<Started> =>
+/** Asks for an agent of a run. The session's timer makes the spawn: see drain. */
+const startAgent = (runId: string, ask: SpawnAsk): Promise<Started> =>
   new Promise(settle => {
-    spawnQueue.push({ ask, settle })
+    spawnQueue.push({ run: runId, ask, settle })
   })
+
+/** Takes out the first job of a run from a queue. */
+const takeFor = <T extends { run: string },>(queue: T[], runId: string): T | undefined => {
+  const at = queue.findIndex(job => job.run === runId)
+
+  return at === -1 ? undefined : queue.splice(at, 1)[0]
+}
 
 /** Starts an agent now: called from the session's timer alone, where a spawn is the main conversation's own. */
 const spawnNow = async ($: Api, ask: SpawnAsk): Promise<Started> => {
   try {
-    const started = await $.agent.spawn({ subagentType: ask.type, description: ask.description, prompt: ask.prompt })
+    // An agent of a run in a worktree works in it; the engine may refuse the folder, as it may any spawn.
+    const started = await $.agent.spawn({ subagentType: ask.type, description: ask.description, prompt: ask.prompt, ...(ask.cwd === '' ? {} : { cwd: ask.cwd }) })
 
     if (started.deny !== undefined) {
       return { deny: started.deny }
@@ -511,24 +566,39 @@ const wakeNow = async ($: Api, agentId: string, message: string): Promise<boolea
  * a spawn made while handling a subagent's call counts one level deeper, and
  * the engine refuses one past its depth cap, while a timer's spawn is the
  * main conversation's own. A message sent from the timer waits on the
- * session alone, not on the call that wrote it.
+ * session alone, not on the call that wrote it. Each run's agents are
+ * started and woken in turn, the runs apart: a spawn that hangs holds its
+ * own run alone.
  */
 const drain = async ($: Api): Promise<void> => {
   for (let message = outbox.shift(); message !== undefined; message = outbox.shift()) {
     void Promise.resolve($.prompt.submit({ text: message })).catch(() => undefined)
   }
 
-  for (let job = wakeQueue.shift(); job !== undefined; job = wakeQueue.shift()) {
-    job.settle(await wakeNow($, job.agentId, job.text))
-  }
+  for (const runId of new Set([...wakeQueue, ...spawnQueue].map(job => job.run))) {
+    if (draining.has(runId)) {
+      continue
+    }
 
-  for (let job = spawnQueue.shift(); job !== undefined; job = spawnQueue.shift()) {
-    job.settle(await spawnNow($, job.ask))
+    draining.add(runId)
+    void (async () => {
+      try {
+        for (let job = takeFor(wakeQueue, runId); job !== undefined; job = takeFor(wakeQueue, runId)) {
+          job.settle(await wakeNow($, job.agentId, job.text))
+        }
+
+        for (let job = takeFor(spawnQueue, runId); job !== undefined; job = takeFor(spawnQueue, runId)) {
+          job.settle(await spawnNow($, job.ask))
+        }
+      } finally {
+        draining.delete(runId)
+      }
+    })()
   }
 }
 
 /**
- * Writes the board and the run's state. One write at a time, in order: the
+ * Writes the board and each run's state. One write at a time, in order: the
  * page is written beside its name and moved over it, so a browser that
  * reloads meanwhile reads a whole page.
  */
@@ -537,27 +607,36 @@ const publish = ($: Api): Promise<void> => {
     .then(async () => {
       // What the mod writes under runs/ is no part of the project's history.
       if (!isIgnoreWritten) {
-        await $.fs.write(DIR + '/.gitignore', 'runs/\n', { ifVersion: 0 }).catch(() => undefined)
+        await $.fs.write(inSession(DIR + '/.gitignore'), 'runs/\n', { ifVersion: 0 }).catch(() => undefined)
         isIgnoreWritten = true
       }
 
-      const run = await read($, runAtom)
+      const runs = await read($, runsAtom)
       const messages: Record<string, string> = {}
 
-      for (const entry of run?.log.slice(-80) ?? []) {
-        if (run !== null && entry.detail !== undefined) {
-          const key = run.id + '/' + entry.detail
-          // After a reload of the mod the files still hold what was said.
-          const body = told.get(key) ?? (await $.fs.read(RUNS + '/' + run.id + '/messages/' + entry.detail).catch(() => ''))
+      for (const run of runs) {
+        for (const entry of run.log.slice(-80)) {
+          if (entry.detail !== undefined) {
+            const key = run.id + '/' + entry.detail
+            // After a reload of the mod the files still hold what was said.
+            const body = told.get(key) ?? (await $.fs.read(inSession(RUNS + '/' + run.id + '/messages/' + entry.detail)).catch(() => ''))
 
-          told.set(key, body)
-          messages[entry.detail] = body
+            told.set(key, body)
+            messages[key] = body
+          }
+        }
+      }
+
+      // What a run the session no longer keeps changed is forgotten.
+      for (const id of [...changesOf.keys()]) {
+        if (!runs.some(run => run.id === id)) {
+          changesOf.delete(id)
         }
       }
 
       const html = renderBoard({
-        run,
-        changes: run !== null && changesOf === run.id ? changes : null,
+        runs,
+        changes: Object.fromEntries(changesOf),
         messages,
         design: await read($, designAtom),
         focus: await read($, focusAtom),
@@ -565,13 +644,19 @@ const publish = ($: Api): Promise<void> => {
         now: await $.clock.now(),
         refreshSeconds: config.boardRefreshSeconds,
         stages: config.stages,
+        stack: await read($, stackAtom),
       })
 
-      await $.fs.write(BOARD_PATH + '.tmp', html)
-      await $.fs.rename(BOARD_PATH + '.tmp', BOARD_PATH)
+      await $.fs.write(inSession(BOARD_PATH + '.tmp'), html)
+      await $.fs.rename(inSession(BOARD_PATH + '.tmp'), inSession(BOARD_PATH))
 
-      if (run !== null) {
-        await $.fs.write(RUNS + '/' + run.id + '/state.json', JSON.stringify(run, null, 2) + '\n')
+      for (const run of runs) {
+        const state = JSON.stringify(run, null, 2) + '\n'
+
+        if (written.get(run.id) !== state) {
+          await $.fs.write(inSession(RUNS + '/' + run.id + '/state.json'), state)
+          written.set(run.id, state)
+        }
       }
     })
     .catch(() => undefined)
@@ -597,7 +682,7 @@ const tell = async ($: Api, runId: string, label: string, parts: readonly (reado
   const body = parts.map(([title, part]) => '# ' + title + '\n\n' + part.trim() + '\n').join('\n')
 
   told.set(runId + '/' + name, body)
-  await $.fs.write(RUNS + '/' + runId + '/messages/' + name, body).catch(() => undefined)
+  await $.fs.write(inSession(RUNS + '/' + runId + '/messages/' + name), body).catch(() => undefined)
 
   return name
 }
@@ -620,11 +705,16 @@ const SNAPSHOT = [
   'printf "%s" "$tree"',
 ].join('\n')
 
-/** The working tree as a git tree, compared with base when there is one; null outside a repository. */
-const snapshot = async ($: Api, runId: string, base: string): Promise<string | null> => {
+/**
+ * The run's working tree as a git tree, compared with base when there is
+ * one; null outside a repository. The tree is the run's folder, its worktree
+ * where it has one; the index and the diff are the run's records, in the
+ * session's folder.
+ */
+const snapshot = async ($: Api, run: Run, base: string): Promise<string | null> => {
   try {
-    const folder = RUNS + '/' + runId
-    const done = await $.process.run(['sh', '-c', SNAPSHOT, 'sh', (await $.session.cwd()) + '/' + folder + '/git-index', base, folder + '/changes.diff'], { timeoutMs: 60_000 })
+    const folder = inSession(RUNS + '/' + run.id)
+    const done = await $.process.run(['sh', '-c', SNAPSHOT, 'sh', folder + '/git-index', base, folder + '/changes.diff'], { timeoutMs: 60_000, ...runIn(run.cwd) })
     const tree = done.stdout.trim()
 
     return done.exitCode === 0 && /^[0-9a-f]{40,64}$/.test(tree) ? tree : null
@@ -634,28 +724,28 @@ const snapshot = async ($: Api, runId: string, base: string): Promise<string | n
 }
 
 /**
- * Reads again what the run changed in the working tree since it started,
- * and writes the board with it. One reading at a time.
+ * Reads again what a run changed in its folder since it started, and writes
+ * the board with it. One reading at a time for each run.
  */
-const refreshChanges = async ($: Api, isWatching = false): Promise<void> => {
-  const run = await read($, runAtom)
+const refreshChanges = async ($: Api, runId: string, isWatching = false): Promise<void> => {
+  const run = (await read($, runsAtom)).find(item => item.id === runId)
   const base = run?.base ?? null
 
-  if (run === null || base === null || isDiffing || (isWatching && run.phase !== 'running')) {
+  if (run === undefined || base === null || diffing.has(runId) || (isWatching && run.phase !== 'running')) {
     return
   }
 
-  isDiffing = true
+  diffing.add(runId)
 
   try {
-    if ((await snapshot($, run.id, base)) === null) {
+    if ((await snapshot($, run, base)) === null) {
       return
     }
 
-    const source = await $.fs.read(RUNS + '/' + run.id + '/changes.diff').catch(() => '')
+    const source = await $.fs.read(inSession(RUNS + '/' + run.id + '/changes.diff')).catch(() => '')
     const zones = zonesOf(run)
 
-    changes = {
+    changesOf.set(run.id, {
       at: await $.clock.now(),
       isCut: source.length >= 780_000,
       files: parseDiff(source)
@@ -665,21 +755,451 @@ const refreshChanges = async ($: Api, isWatching = false): Promise<void> => {
           owner: ownerOf(file.path, zones),
           taskIds: run.tasks.filter(task => Object.values(task.paths).some(paths => paths.includes(file.path))).map(task => task.id),
         })),
-    }
-    changesOf = run.id
+    })
   } finally {
-    isDiffing = false
+    diffing.delete(runId)
   }
 
   await publish($)
 }
 
-/** Changes the run, if there is one, and writes the board again. */
-const mutate = async ($: Api, change: (run: Run, at: number) => Run): Promise<void> => {
+/**
+ * Reads again what each run under way changed, each in its own folder, side
+ * by side; with isAll, the ended runs not read yet too.
+ */
+const refreshRuns = async ($: Api, isAll = false): Promise<void> => {
+  const runs = await read($, runsAtom)
+
+  await Promise.all(
+    runs
+      .filter(run => run.phase === 'running' || (isAll && !changesOf.has(run.id)))
+      .map(run => refreshChanges($, run.id, !isAll).catch(() => undefined)),
+  )
+}
+
+/** What a command came to: its exit code (null when it could not start or did not finish) and what it printed. */
+type Ran = { exitCode: number | null; stdout: string; output: string }
+
+/** Runs a command, in folder cwd when one is named, else in the session's, and never rejects. */
+const ran = async ($: Api, argv: readonly string[], init: { cwd?: string; env?: Record<string, string>; timeoutMs?: number } = {}): Promise<Ran> => {
+  const { cwd = '', ...rest } = init
+
+  try {
+    const done = await $.process.run(argv, { timeoutMs: 30_000, ...rest, ...runIn(cwd) })
+
+    return { exitCode: done.exitCode, stdout: done.stdout, output: [done.stdout, done.stderr].filter(part => part.trim() !== '').join('\n').trim() }
+  } catch (error) {
+    return { exitCode: null, stdout: '', output: error instanceof Error ? error.message : String(error) }
+  }
+}
+
+/** A git command, in folder when one is named, else in the session's. */
+const git = ($: Api, args: readonly string[], folder = '', timeoutMs = 30_000): Promise<Ran> =>
+  ran($, ['git', ...args], { timeoutMs, cwd: folder })
+
+/** How a command failed, then what it printed: " (exit 1). What it printed: ...". */
+const failed = (done: Ran): string =>
+  ' (' + (done.exitCode === null ? 'it did not finish, or could not start' : 'exit ' + done.exitCode) + ').' +
+  (done.output === '' ? ' It printed nothing.' : ' What it printed:\n' + tail(done.output, 4_000))
+
+/** What every worktree hook is given, as ATELIER_* variables. */
+type HookPlace = { layer: string; branch: string; base: string; worktree: string; run: string; root: string }
+
+/** Runs one of the person's worktree hooks through sh -c, in folder, with the ATELIER_* variables. */
+const hook = ($: Api, command: string, folder: string, place: HookPlace): Promise<Ran> =>
+  ran($, ['sh', '-c', command], {
+    cwd: folder,
+    env: {
+      ATELIER_LAYER: place.layer,
+      ATELIER_BRANCH: place.branch,
+      ATELIER_BASE: place.base,
+      ATELIER_WORKTREE: place.worktree,
+      ATELIER_RUN: place.run,
+      ATELIER_ROOT: place.root,
+    },
+    timeoutMs: config.worktree.timeoutSeconds * 1000,
+  })
+
+/** The session's folder, absolute, without a slash at its end: the project's root. */
+const rootOf = (): string => inSession('')
+
+/** The commit a ref names, in folder; null when it names none. */
+const commitOf = async ($: Api, ref: string, folder = ''): Promise<string | null> => {
+  const found = await git($, ['rev-parse', '--verify', '--quiet', ref + '^{commit}'], folder)
+  const sha = found.stdout.trim()
+
+  return found.exitCode === 0 && /^[0-9a-f]{40,64}$/.test(sha) ? sha : null
+}
+
+/** The worktrees git knows: each one's folder and branch, and whether its folder is gone. None when git cannot tell. */
+const worktreesOf = async ($: Api): Promise<{ path: string; branch: string; isGone: boolean }[]> => {
+  const listed = await git($, ['worktree', 'list', '--porcelain'])
+
+  if (listed.exitCode !== 0) {
+    return []
+  }
+
+  return listed.stdout
+    .split(/\n\s*\n/)
+    .map(block => {
+      const lines = block.split('\n')
+
+      return {
+        path: lines.find(line => line.startsWith('worktree '))?.slice('worktree '.length).trim() ?? '',
+        branch: lines.find(line => line.startsWith('branch '))?.slice('branch '.length).trim().replace(/^refs\/heads\//, '') ?? '',
+        isGone: lines.some(line => line.startsWith('prunable')),
+      }
+    })
+    .filter(tree => tree.path !== '')
+}
+
+/** How many entries git status lists in a folder, what is under .atelier/ left out where asked; null when git cannot tell. */
+const uncommitted = async ($: Api, folder: string, isAtelierLeftOut = false): Promise<number | null> => {
+  const status = await git($, ['status', '--porcelain'], folder)
+
+  if (status.exitCode !== 0) {
+    return null
+  }
+
+  return status.stdout
+    .split('\n')
+    .filter(line => line.trim() !== '')
+    .filter(line => !isAtelierLeftOut || !line.slice(3).replace(/^"/, '').startsWith(DIR + '/'))
+    .length
+}
+
+/** Adds to .atelier/.gitignore the lines it lacks, and keeps the rest; writes it whole where there is none. */
+const ignore = async ($: Api, lines: readonly string[]): Promise<void> => {
+  const path = inSession(DIR + '/.gitignore')
+  const now = await $.fs.read(path).catch(() => null)
+
+  if (now === null) {
+    await $.fs.write(path, ['runs/', ...lines.filter(line => line !== 'runs/')].join('\n') + '\n', { ifVersion: 0 }).catch(() => undefined)
+
+    return
+  }
+
+  const have = now.split('\n').map(line => line.trim())
+  const missing = lines.filter(line => !have.includes(line))
+
+  if (missing.length > 0) {
+    await $.fs.write(path, now + (now === '' || now.endsWith('\n') ? '' : '\n') + missing.join('\n') + '\n').catch(() => undefined)
+  }
+}
+
+/**
+ * Where a run starting now works: a layer of the stack, new or worked in
+ * again, or none (the session's folder), and what the lead should know of
+ * it. folder is the run's folder: the layer's worktree, or the same subfolder
+ * of it as the session's folder is of the repository.
+ */
+type Placed = { layer: Layer | null; isNew: boolean; folder: string; notes: string[] }
+
+/** The worktree git lists for a layer: by its folder, or by its branch where git spells the folder its own way (links resolved). */
+const treeOf = async ($: Api, layer: Layer): Promise<{ path: string; branch: string; isGone: boolean } | undefined> => {
+  const trees = await worktreesOf($)
+
+  return trees.find(item => item.path === layer.path) ?? trees.find(item => item.branch === layer.branch)
+}
+
+/**
+ * Finds or makes the place of a run about to start. Inside a git repository
+ * with worktrees on, it works in a layer of the stack: the one layer names,
+ * which it works in again, or a new one stacked on the one on names, on the
+ * layer made last, or on the session's HEAD (on: base, or an empty stack).
+ * A new layer's worktree is made here, then set up; a failure makes no
+ * layer and refuses the start, and a worktree a failing setup leaves is the
+ * person's to look at. Elsewhere the run works in the session's folder, as
+ * it always did. A string: why the start is refused.
+ */
+/** Whether a run starting now works in a layer of the stack: worktrees on, inside a git repository. */
+const isStackable = async ($: Api): Promise<boolean> =>
+  config.worktree.enabled && (await git($, ['rev-parse', '--is-inside-work-tree'])).stdout.trim() === 'true'
+
+const placeRun = async ($: Api, asked: { on: string; layer: string }, runId: string, specPath: string, at: number, isStacked: boolean): Promise<Placed | string> => {
+  if (!isStacked) {
+    return asked.on === '' && asked.layer === ''
+      ? { layer: null, isNew: false, folder: '', notes: [] }
+      : (config.worktree.enabled ? 'This folder is not in a git repository' : 'worktree.enabled is false in the config in force') +
+          ': a run works in the session\'s folder, and there is no stack. Start it without on and layer.'
+  }
+
+  const root = rootOf()
+  const stack = await read($, stackAtom)
+  const names = stack.length === 0 ? 'it has none yet' : 'its layers: ' + stack.map(item => item.name).join(', ')
+  // A session in a subfolder of the repository: its runs work in that subfolder of their worktree.
+  const prefix = (await git($, ['rev-parse', '--show-prefix'])).stdout.trim().replace(/\/+$/, '')
+  const folderOf = (path: string): string => (prefix === '' ? path : path + '/' + prefix)
+
+  if (asked.layer !== '') {
+    const layer = stack.find(item => item.name === asked.layer)
+
+    if (layer === undefined) {
+      return 'There is no layer "' + asked.layer + '" in this session\'s stack (' + names + ').'
+    }
+
+    const tree = await treeOf($, layer)
+
+    if (tree === undefined || tree.isGone) {
+      return 'The worktree of layer ' + layer.name + ' at ' + layer.path + ' is gone. /atelier drop ' + layer.name + ' takes the layer out of the stack.'
+    }
+
+    const left = await uncommitted($, layer.path)
+
+    return {
+      layer: { ...layer, runs: [...layer.runs, runId] },
+      isNew: false,
+      folder: folderOf(layer.path),
+      notes: left === null || left === 0 ? [] : ['Its worktree has ' + plural(left, 'uncommitted change') + ': the run works over what is there, and the commit at its end takes it in too.'],
+    }
+  }
+
+  const below = asked.on === 'base' ? undefined : asked.on === '' ? stack.at(-1) : stack.find(item => item.name === asked.on)
+
+  if (asked.on !== '' && asked.on !== 'base' && below === undefined) {
+    return 'There is no layer "' + asked.on + '" to stack on (' + names + '); on: base stacks the run on the session\'s own branch.'
+  }
+
+  // At the bottom, the session's branch, or its commit where it is on none.
+  const head = below === undefined ? await git($, ['symbolic-ref', '--quiet', '--short', 'HEAD']) : null
+  const asRef = below?.branch ?? (head !== null && head.exitCode === 0 && head.stdout.trim() !== '' ? head.stdout.trim() : 'HEAD')
+  const baseCommit = await commitOf($, asRef)
+
+  if (baseCommit === null) {
+    return below === undefined
+      ? 'The session\'s HEAD has no commit yet, and a worktree starts from one. Have the person make a first commit, or set worktree.enabled: false in ' + CONFIG_PATH + '.'
+      : 'The branch ' + below.branch + ' of layer ' + below.name + ' has no commit git can read. /atelier status shows the stack.'
+  }
+
+  const base = asRef === 'HEAD' ? baseCommit : asRef
+  const slug = (specPath.split('/').at(-1) ?? '').replace(/\.[^.]*$/, '').replace(/[^A-Za-z0-9_-]+/g, '-').replace(/^[-_]+/, '').slice(0, 40) || 'layer'
+  const dir = normalize(config.worktree.dir.startsWith('/') ? config.worktree.dir : root + '/' + config.worktree.dir)
+  // The spec's slug, made unique: in the stack, among the branches, and among the folders.
+  const isFree = async (name: string): Promise<boolean> =>
+    !stack.some(item => item.name === name) &&
+    (await commitOf($, 'refs/heads/' + config.worktree.branch.replaceAll('{name}', name))) === null &&
+    !(await $.fs.stat(dir + '/' + name).then(() => true, () => false))
+  let name = slug
+
+  for (let count = 2; !(await isFree(name)); count += 1) {
+    if (count > 50) {
+      return 'No name is free for a new layer from ' + specPath + ': ' + slug + ' to ' + slug + '-50 are all taken, in the stack, as branches or as folders of ' + dir + '.'
+    }
+
+    name = slug + '-' + count
+  }
+
+  const branch = config.worktree.branch.replaceAll('{name}', name)
+  let path = dir + '/' + name
+  const place: HookPlace = { layer: name, branch, base, worktree: path, run: runId, root }
+
+  if (config.worktree.create === '') {
+    // Worktrees atelier makes under .atelier/ are no part of the project's history.
+    const kept = relativeTo(root + '/' + DIR, dir)
+
+    if (kept !== null && kept !== '') {
+      await ignore($, ['runs/', kept + '/'])
+    }
+
+    const made = await git($, ['worktree', 'add', '-b', branch, path, base], '', config.worktree.timeoutSeconds * 1000)
+
+    if (made.exitCode !== 0) {
+      return 'git worktree add -b ' + branch + ' ' + path + ' ' + base + ' failed' + failed(made)
+    }
+
+    // The folder as git spells it, which the later commands compare with.
+    path = (await worktreesOf($)).find(item => item.branch === branch && !item.isGone)?.path ?? path
+  } else {
+    const made = await hook($, config.worktree.create, root, place)
+
+    if (made.exitCode !== 0) {
+      return 'worktree.create failed, and no worktree was made for the run' + failed(made)
+    }
+
+    // What the command printed is the person's: the worktree is found by its branch.
+    const tree = (await worktreesOf($)).find(item => item.branch === branch && !item.isGone)
+
+    if (tree === undefined) {
+      return 'worktree.create exited 0, but git lists no worktree on the branch ' + branch + ', so the run did not start.' + (made.output === '' ? ' It printed nothing.' : ' What it printed:\n' + tail(made.output, 4_000))
+    }
+
+    path = tree.path
+  }
+
+  if (config.worktree.setup !== '') {
+    const set = await hook($, config.worktree.setup, path, { ...place, worktree: path })
+
+    if (set.exitCode !== 0) {
+      return (
+        'worktree.setup failed in ' + path + ', so the run did not start and no layer was added to the stack. The worktree is left there, on the branch ' + branch +
+        ', for the person to look at; git worktree remove --force ' + path + ' and git branch -D ' + branch + ' take it away' + failed(set)
+      )
+    }
+  }
+
+  // What the new worktree does not have: it starts from committed state alone.
+  const notes: string[] = []
+
+  if (below === undefined) {
+    const left = await uncommitted($, '', true)
+
+    if (left !== null && left > 0) {
+      notes.push('This folder has ' + plural(left, 'uncommitted change') + ' (outside ' + DIR + '/) that the new worktree does not have: it starts from the last commit of ' + base + '.')
+    }
+  } else {
+    const busy = underWay(await read($, runsAtom)).find(item => item.layer === below.name)
+    const left = await uncommitted($, below.path)
+
+    if (busy !== undefined) {
+      notes.push('Layer ' + below.name + ' has run ' + busy.id + ' under way: the new layer starts from its last commit, without what that run is making.')
+    }
+
+    if (left !== null && left > 0) {
+      notes.push('Layer ' + below.name + ' has ' + plural(left, 'uncommitted change') + ' in its worktree that the new layer does not have: it starts from the last commit of ' + below.branch + '.')
+    }
+  }
+
+  return {
+    layer: { name, branch, path, on: below?.name ?? '', base, baseCommit, specPath, runs: [runId], commit: '', createdAt: at },
+    isNew: true,
+    folder: folderOf(path),
+    notes,
+  }
+}
+
+/**
+ * Commits what a run that is done leaves in its layer's worktree, all of it
+ * but the run records a .atelier/runs/ there would hold (the session's are in
+ * its own folder, and none belongs in the layer), under the spec's title,
+ * with a line that names the run.
+ */
+const commitRun = async ($: Api, run: Run, layer: Layer): Promise<Committed> => {
+  const added = await git($, ['add', '-A', '--', ':/', ':(exclude)' + RUNS], run.cwd, 120_000)
+
+  if (added.exitCode !== 0) {
+    return { failed: 'git add -A' + failed(added) }
+  }
+
+  const staged = await git($, ['diff', '--cached', '--quiet'], run.cwd)
+
+  if (staged.exitCode === 0) {
+    return { none: true }
+  }
+
+  if (staged.exitCode !== 1) {
+    return { failed: 'git diff --cached --quiet' + failed(staged) }
+  }
+
+  const spec = await $.fs.read(inSession(run.specPath)).catch(() => '')
+  const title = /^ {0,3}#{1,6}[ \t]+(.+?)[ \t#]*$/m.exec(spec)?.[1]?.trim() || layer.name
+  const made = await git($, ['commit', '-m', title, '-m', 'Made by atelier run ' + run.id + '.'], run.cwd, 120_000)
+
+  if (made.exitCode !== 0) {
+    return { failed: 'git commit' + failed(made) }
+  }
+
+  const sha = await commitOf($, 'HEAD', run.cwd)
+
+  return sha === null ? { failed: 'git commit exited 0, but the commit it made cannot be read in ' + run.cwd + '.' } : { made: sha, title }
+}
+
+/**
+ * The end of a run that has a layer: a run that is done has its work
+ * committed there, and the layer records the commit; a stopped one commits
+ * nothing. Says so, for the run's last message.
+ */
+const closeLayer = async ($: Api, run: Run): Promise<string> => {
+  const layer = (await read($, stackAtom)).find(item => item.name === run.layer)
+
+  if (layer === undefined) {
+    return ''
+  }
+
+  const committed = run.phase === 'done' ? await commitRun($, run, layer) : null
+
+  if (committed !== null && 'made' in committed) {
+    await update($, stackAtom, list => list.map(item => (item.name === layer.name ? { ...item, commit: committed.made } : item)))
+  }
+
+  await mutate($, run.id, (held, at) =>
+    logged(
+      held,
+      at,
+      committed === null
+        ? 'nothing committed: the run stopped, and its work is left in ' + layer.path
+        : 'made' in committed
+          ? 'committed ' + committed.made.slice(0, 7) + ' on ' + layer.branch
+          : 'none' in committed
+            ? 'nothing to commit on ' + layer.branch
+            : 'the commit on ' + layer.branch + ' failed: the work is left in ' + layer.path,
+    ),
+  )
+
+  return layerText(layer, committed)
+}
+
+/**
+ * The stack as the status lists it, the bottom first: each layer's branch,
+ * what it is stacked on, its last commit, its folder, a run under way in it,
+ * and how many commits its base has that it has not (it needs a rebase).
+ * A git that fails leaves that last part out.
+ */
+const stackLines = async ($: Api, runs: readonly Run[]): Promise<string[]> => {
+  const stack = await read($, stackAtom)
+
+  if (stack.length === 0) {
+    return []
+  }
+
+  const lines = await Promise.all(
+    stack.map(async layer => {
+      const behind = await git($, ['rev-list', '--count', layer.branch + '..' + layer.base])
+      const count = behind.exitCode === 0 ? Number.parseInt(behind.stdout.trim(), 10) : 0
+      // A rebase or an amend moves the branch: the commit named is the one it has now.
+      const head = layer.commit === '' ? null : await commitOf($, 'refs/heads/' + layer.branch)
+      const commit = head ?? layer.commit
+
+      if (commit !== layer.commit) {
+        await update($, stackAtom, list => list.map(item => (item.name === layer.name ? { ...item, commit } : item)))
+      }
+
+      return (
+        '  ' + layer.name + ': branch ' + layer.branch + ', on ' + belowOf(layer) + ', ' + (commit === '' ? 'no commit yet' : 'last commit ' + commit.slice(0, 7)) + ', in ' + layer.path +
+        underWay(runs)
+          .filter(run => run.layer === layer.name)
+          .map(run => '; run ' + run.id + ' is under way in it')
+          .join('') +
+        (count > 0 ? '; ' + layer.base + ' has ' + plural(count, 'commit') + ' it has not: it needs a rebase' : '')
+      )
+    }),
+  )
+
+  return ['Stack, the bottom first:', ...lines]
+}
+
+/** Changes one run, if the session still has it, and writes the board again. */
+const mutate = async ($: Api, runId: string, change: (run: Run, at: number) => Run): Promise<void> => {
   const at = await $.clock.now()
 
-  await update($, runAtom, run => (run === null ? run : change(run, at)))
+  await update($, runsAtom, runs => runs.map(run => (run.id === runId ? change(run, at) : run)))
   void publish($)
+}
+
+/** The runs under way. */
+const underWay = (runs: readonly Run[]): Run[] => runs.filter(run => run.phase === 'running')
+
+/** The run an agent works for: an agent's id is one run's alone. */
+const runWith = (runs: readonly Run[], agentId: string | undefined): Run | undefined =>
+  agentId === undefined ? undefined : runs.find(run => run.workers.some(worker => worker.id === agentId))
+
+/** The runs the session keeps: each one under way, and the last ENDED_KEPT to end, in the order they started. */
+const keptOf = (runs: readonly Run[]): Run[] => {
+  // A run's log ends with its end.
+  const endOf = (run: Run): number => run.log.at(-1)?.at ?? run.startedAt
+  const ended = runs.filter(run => run.phase !== 'running').sort((one, other) => endOf(one) - endOf(other))
+  const dropped = new Set(ended.slice(0, Math.max(0, ended.length - ENDED_KEPT)).map(run => run.id))
+
+  return runs.filter(run => !dropped.has(run.id))
 }
 
 const withTasks = (run: Run, ids: readonly string[], change: (task: Task) => Task): Run => ({
@@ -753,64 +1273,74 @@ const roundOf = (run: Run, pass: Pass): string => {
   return round <= 1 ? '' : ', round ' + round
 }
 
-/** Adds a question for the design lead and resolves its id, the next free one even when two are asked at once. */
-const addQuestion = async ($: Api, fields: { text: string; about: 'escalate' | 'then' | 'decisions'; pass: number }, change: (run: Run) => Run = run => run): Promise<string> => {
+/**
+ * Adds a question of a run for the design lead and resolves its id: the
+ * session's next one, unique across its runs even when two are asked at once.
+ */
+const addQuestion = async ($: Api, runId: string, fields: { text: string; about: 'escalate' | 'then' | 'decisions'; pass: number }, change: (run: Run) => Run = run => run): Promise<string> => {
   const at = await $.clock.now()
   const made = { id: '' }
 
-  await update($, runAtom, run => {
-    if (run === null) {
-      return run
-    }
+  await update($, askedAtom, count => {
+    made.id = 'q' + (count + 1)
 
-    made.id = 'q' + (run.questions.length + 1)
-
-    return change({ ...run, questions: [...run.questions, { id: made.id, text: fields.text, askedAt: at, answer: null, about: fields.about, pass: fields.pass }] })
+    return count + 1
   })
+  await update($, runsAtom, runs =>
+    runs.map(run =>
+      run.id === runId ? change({ ...run, questions: [...run.questions, { id: made.id, text: fields.text, askedAt: at, answer: null, about: fields.about, pass: fields.pass }] }) : run,
+    ),
+  )
   void publish($)
 
   return made.id
 }
 
 /**
- * Moves the run on: each step reads it from the session's state and makes
- * one move, until there is none to make. It runs from the session's timer,
- * where what it starts is the main conversation's own (see drain), and it
- * waits on nothing that lives in this module alone: a reload of the mod
- * finds the run where the state left it, and the next tick goes on from
- * there. One step at a time.
+ * Moves each run under way on: each step reads its run from the session's
+ * state and makes one move, until there is none to make. It runs from the
+ * session's timer, where what it starts is the main conversation's own (see
+ * drain), and it waits on nothing that lives in this module alone: a reload
+ * of the mod finds each run where the state left it, and the next tick goes
+ * on from there. One step at a time for each run; the runs go side by side,
+ * so one that waits on a spawn holds no other.
  */
 const advance = async ($: Api): Promise<void> => {
-  if (isAdvancing) {
-    return
+  for (const run of underWay(await read($, runsAtom))) {
+    if (!advancing.has(run.id)) {
+      void advanceRun($, run.id)
+    }
   }
+}
 
-  isAdvancing = true
+/** Makes the moves of one run, one after the other, until there is none to make. */
+const advanceRun = async ($: Api, runId: string): Promise<void> => {
+  advancing.add(runId)
 
   try {
-    for (let count = 0; count < 50 && (await step($)); count += 1) {
+    for (let count = 0; count < 50 && (await step($, runId)); count += 1) {
       // Each step reads the run again.
     }
   } catch {
     // A step that failed is made again at the next tick.
   } finally {
-    isAdvancing = false
+    advancing.delete(runId)
   }
 }
 
-/** One move of the run, if there is one to make; whether it made one. */
-const step = async ($: Api): Promise<boolean> => {
-  const run = await read($, runAtom)
+/** One move of a run, if there is one to make; whether it made one. */
+const step = async ($: Api, runId: string): Promise<boolean> => {
+  const run = (await read($, runsAtom)).find(item => item.id === runId)
   const pass = run?.passes.at(-1)
 
-  if (run === null || run.phase !== 'running' || pass === undefined) {
+  if (run === undefined || run.phase !== 'running' || pass === undefined) {
     return false
   }
 
   const stage = run.stages.find(item => item.name === pass.stage)
 
   if (stage === undefined) {
-    await finish($, 'stopped', 'its pipeline has no stage ' + pass.stage)
+    await finish($, run.id, 'stopped', 'its pipeline has no stage ' + pass.stage)
 
     return true
   }
@@ -846,23 +1376,23 @@ const launch = async ($: Api, run: Run, pass: Pass, stage: StageDef): Promise<vo
     const jobs = commandsOf(config, stage)
 
     // Its start is the token of the command now at work: see runCommand.
-    await mutate($, (held, now) =>
+    await mutate($, run.id, (held, now) =>
       logged(withPass(held, pass.id, item => ({ ...item, state: 'working', startedAt: at })), now, 'running: ' + (jobs.length === 0 ? 'nothing' : jobs.join(' ; '))),
     )
     // Not waited on: a suite may run for minutes, and the run is stopped meanwhile.
-    void runCommand($, run.id, pass.id, at, stage, jobs)
+    void runCommand($, run.id, pass.id, at, stage, jobs, run.cwd)
 
     return
   }
 
-  await mutate($, held => withPass(held, pass.id, item => ({ ...item, state: 'working' })))
+  await mutate($, run.id, held => withPass(held, pass.id, item => ({ ...item, state: 'working' })))
 
   if (stage.mode === 'parallel') {
     await startParallel($, run, pass, stage)
   } else if (stage.mode === 'orchestrated') {
     await startOrchestrator($, run, pass, stage)
   } else {
-    await mutate($, (held, now) =>
+    await mutate($, run.id, (held, now) =>
       withPass(held, pass.id, item => ({ ...item, state: 'closed', verdict: 'stop', endedAt: now, outcome: 'is the design lead\'s, which a run does not go back to' })),
     )
   }
@@ -876,14 +1406,15 @@ const isSuite = (stage: StageDef): boolean => stage.run === '' || (stage.isBuilt
  * once may fight over a build folder or a port) and closes its pass: it
  * passes when each exits 0. token is the pass's start as the command began:
  * a result that comes once the pass was started again (after a reload) or
- * is over is dropped.
+ * is over is dropped. They run in the run's folder: cwd, its worktree, or
+ * the session's folder when empty.
  */
-const runCommand = async ($: Api, runId: string, passId: number, token: number, stage: StageDef, jobs: readonly string[]): Promise<void> => {
+const runCommand = async ($: Api, runId: string, passId: number, token: number, stage: StageDef, jobs: readonly string[], cwd: string): Promise<void> => {
   const ran: { command: string; exitCode: number | null; output: string }[] = []
 
   for (const command of jobs) {
     try {
-      const done = await $.process.run(['sh', '-c', command], { timeoutMs: config.test.timeoutSeconds * 1000 })
+      const done = await $.process.run(['sh', '-c', command], { timeoutMs: config.test.timeoutSeconds * 1000, ...runIn(cwd) })
 
       ran.push({ command, exitCode: done.exitCode, output: [done.stdout, done.stderr].filter(part => part.trim() !== '').join('\n') })
     } catch (error) {
@@ -898,7 +1429,7 @@ const runCommand = async ($: Api, runId: string, passId: number, token: number, 
   const ending = jobs.length === 0 ? 'had nothing to run' : isPassed ? 'passed' : exitCode === null ? 'did not finish' : 'failed (exit ' + exitCode + ')'
   const said = jobs.length === 0 ? undefined : await tell($, runId, stage.name + '-output', [['Output', output]])
 
-  await mutate($, (run, at) => {
+  await mutate($, runId, (run, at) => {
     const pass = run.passes.find(item => item.id === passId)
 
     if (run.id !== runId || run.phase !== 'running' || pass === undefined || pass.state !== 'working' || pass.startedAt !== token) {
@@ -951,10 +1482,10 @@ const startParallel = async ($: Api, run: Run, pass: Pass, stage: StageDef): Pro
 
   for (const plan of plansOf(run, pass, stage).filter(item => !run.workers.some(worker => worker.pass === pass.id && worker.label === item.label))) {
     const prompt = stageBrief(run, spec, stage, plan.angle, input)
-    const started = await spawnNow($, { type: 'atelier:' + agentName(plan.team), description: 'atelier ' + plan.label + ' (' + run.id + ')', prompt })
+    const started = await spawnNow($, { type: 'atelier:' + agentName(plan.team), description: 'atelier ' + plan.label + ' (' + run.id + ')', prompt, cwd: run.cwd })
     const given = await tell($, run.id, plan.label, [['Instructions', teamPrompt(plan.team, config)], ['Message', prompt]])
 
-    await mutate($, (held, at) =>
+    await mutate($, run.id, (held, at) =>
       logged(
         { ...held, workers: [...held.workers, workerOf({ id: started.agentId ?? '', team: plan.team.name, stage: stage.name, label: plan.label, pass: pass.id, why: started.deny }, at)] },
         at,
@@ -965,8 +1496,8 @@ const startParallel = async ($: Api, run: Run, pass: Pass, stage: StageDef): Pro
   }
 
   // A stage none of whose teams is on any more (the config was read again) has nobody to wait on.
-  if (!(await read($, runAtom))?.workers.some(worker => worker.pass === pass.id)) {
-    await mutate($, (held, at) =>
+  if (!(await read($, runsAtom)).find(item => item.id === run.id)?.workers.some(worker => worker.pass === pass.id)) {
+    await mutate($, run.id, (held, at) =>
       withPass(held, pass.id, item => (item.state === 'working' ? { ...item, state: 'closed', verdict: 'stop', endedAt: at, outcome: 'has no team on' } : item)),
     )
   }
@@ -994,7 +1525,7 @@ const startOrchestrator = async ($: Api, run: Run, pass: Pass, stage: StageDef):
     if (await wakeNow($, earlier.id, message)) {
       const given = await tell($, run.id, label, [['Message', message]])
 
-      await mutate($, (held, at) =>
+      await mutate($, run.id, (held, at) =>
         logged(
           {
             ...held,
@@ -1014,11 +1545,11 @@ const startOrchestrator = async ($: Api, run: Run, pass: Pass, stage: StageDef):
 
   const spec = await readSpec($, run)
   const prompt = orchestratorBrief(run, stage, spec, inputOf(run, pass), config)
-  const started = await spawnNow($, { type: 'atelier:' + orchestratorName(stage), description: 'atelier ' + label + ' (' + run.id + ')', prompt })
+  const started = await spawnNow($, { type: 'atelier:' + orchestratorName(stage), description: 'atelier ' + label + ' (' + run.id + ')', prompt, cwd: run.cwd })
   const agentId = started.agentId
   const given = agentId === undefined ? undefined : await tell($, run.id, label, [['Instructions', orchestratorPrompt(config, stage)], ['Message', prompt]])
 
-  await mutate($, (held, at) => {
+  await mutate($, run.id, (held, at) => {
     const recorded = { ...held, workers: [...held.workers, workerOf({ id: agentId ?? '', team: 'orchestrator', stage: stage.name, label, pass: pass.id, why: started.deny }, at)] }
 
     return agentId === undefined
@@ -1048,7 +1579,7 @@ const gather = async ($: Api, run: Run, pass: Pass, stage: StageDef): Promise<bo
   const late = workers.filter(worker => worker.status === 'running' && now - worker.startedAt > config.agentTimeoutMinutes * 60_000).map(worker => worker.id)
 
   if (late.length > 0) {
-    await mutate($, (held, at) =>
+    await mutate($, run.id, (held, at) =>
       logged(
         { ...held, workers: held.workers.map(worker => (late.includes(worker.id) && worker.status === 'running' ? { ...worker, status: 'failed', endedAt: at } : worker)) },
         at,
@@ -1071,7 +1602,7 @@ const gather = async ($: Api, run: Run, pass: Pass, stage: StageDef): Promise<bo
   const decide = under('decide')
   const verdict = done.length === 0 ? 'stop' : stage.sendsBack !== null && fix !== '' ? 'fail' : 'pass'
 
-  await mutate($, (held, at) =>
+  await mutate($, run.id, (held, at) =>
     logged(
       withPass(held, pass.id, item =>
         item.state === 'working'
@@ -1105,7 +1636,7 @@ const choiceOf = (answer: string | null | undefined): string => (answer ?? '').t
  */
 const judge = async ($: Api, run: Run, pass: Pass, stage: StageDef): Promise<void> => {
   if (pass.verdict !== 'pass' && pass.verdict !== 'fail') {
-    await finish($, 'stopped', stage.name + ' ' + (pass.outcome === '' ? 'could not go on' : pass.outcome))
+    await finish($, run.id, 'stopped', stage.name + ' ' + (pass.outcome === '' ? 'could not go on' : pass.outcome))
 
     return
   }
@@ -1118,7 +1649,7 @@ const judge = async ($: Api, run: Run, pass: Pass, stage: StageDef): Promise<voi
   }
 
   if (pass.verdict === 'pass') {
-    await moveOn($, pass, 'passed')
+    await moveOn($, run, pass, 'passed')
 
     return
   }
@@ -1126,13 +1657,13 @@ const judge = async ($: Api, run: Run, pass: Pass, stage: StageDef): Promise<voi
   const back = stage.sendsBack
 
   if (back === null) {
-    await finish($, 'stopped', stage.name + ' ' + (pass.outcome === '' ? 'failed' : pass.outcome) + ', and nothing in the run can fix it: it sends nothing back')
+    await finish($, run.id, 'stopped', stage.name + ' ' + (pass.outcome === '' ? 'failed' : pass.outcome) + ', and nothing in the run can fix it: it sends nothing back')
 
     return
   }
 
   if (!orderOf(run).some(item => item.name === back.to)) {
-    await finish($, 'stopped', stage.name + ' sends back to ' + back.to + ', which this run does not go through')
+    await finish($, run.id, 'stopped', stage.name + ' sends back to ' + back.to + ', which this run does not go through')
 
     return
   }
@@ -1141,7 +1672,7 @@ const judge = async ($: Api, run: Run, pass: Pass, stage: StageDef): Promise<voi
   const allowed = back.rounds + (run.granted[stage.name] ?? 0)
 
   if (used < allowed) {
-    await sendBack($, pass, back, allowed)
+    await sendBack($, run, pass, back, allowed)
 
     return
   }
@@ -1149,20 +1680,19 @@ const judge = async ($: Api, run: Run, pass: Pass, stage: StageDef): Promise<voi
   const choice = back.then === 'ask' ? choiceOf(run.questions.findLast(question => question.pass === pass.id && question.about === 'then')?.answer) : back.then
 
   if (choice === 'continue') {
-    await moveOn($, pass, 'still found what is to fix with its ' + plural(used, 'return') + ' to ' + back.to + ' used; the run went on')
+    await moveOn($, run, pass, 'still found what is to fix with its ' + plural(used, 'return') + ' to ' + back.to + ' used; the run went on')
   } else if (choice === 'stop') {
-    await finish($, 'stopped', stage.name + ' still ' + (stage.mode === 'command' ? 'fails' : 'finds what is to fix') + ' after ' + plural(used, 'return') + ' to ' + back.to)
+    await finish($, run.id, 'stopped', stage.name + ' still ' + (stage.mode === 'command' ? 'fails' : 'finds what is to fix') + ' after ' + plural(used, 'return') + ' to ' + back.to)
   } else {
     await ask($, run, pass, 'then')
   }
 }
 
 /** The run goes on past a stage: to the next one, or to its end after the last. */
-const moveOn = async ($: Api, pass: Pass, outcome: string): Promise<void> => {
-  const run = await read($, runAtom)
-  const next = run === null ? undefined : nextAfter(run, pass.stage)
+const moveOn = async ($: Api, run: Run, pass: Pass, outcome: string): Promise<void> => {
+  const next = nextAfter(run, pass.stage)
 
-  await mutate($, (held, at) => {
+  await mutate($, run.id, (held, at) => {
     if (held.phase !== 'running') {
       return held
     }
@@ -1174,13 +1704,13 @@ const moveOn = async ($: Api, pass: Pass, outcome: string): Promise<void> => {
   })
 
   if (next === undefined) {
-    await finish($, 'done', '')
+    await finish($, run.id, 'done', '')
   }
 }
 
 /** A stage sends the run back to an earlier one, with what it found to fix and what the person decided. */
-const sendBack = async ($: Api, pass: Pass, back: SendsBack, allowed: number): Promise<void> => {
-  await mutate($, (held, at) => {
+const sendBack = async ($: Api, run: Run, pass: Pass, back: SendsBack, allowed: number): Promise<void> => {
+  await mutate($, run.id, (held, at) => {
     if (held.phase !== 'running') {
       return held
     }
@@ -1211,29 +1741,30 @@ const ask = async ($: Api, run: Run, pass: Pass, about: 'then' | 'decisions'): P
     about === 'then'
       ? pass.stage + ' still ' + (stage?.mode === 'command' ? 'fails' : 'finds what is to fix') + ', with the ' + plural(used, 'return') + ' to ' + (back?.to ?? 'an earlier stage') + ' it has used. What it found:\n\n' + cutEnd(pass.fix, 6_000)
       : pass.stage + ' keeps what takes the person\'s decision, and the run waits on it:\n\n' + cutEnd(pass.decide, 6_000)
-  const id = await addQuestion($, { text, about, pass: pass.id }, held => withPass(held, pass.id, item => ({ ...item, state: 'asking' })))
+  const id = await addQuestion($, run.id, { text, about, pass: pass.id }, held => withPass(held, pass.id, item => ({ ...item, state: 'asking' })))
   const message =
-    'Run ' + run.id + ' waits on your answer to ' + id + '. ' + text + '\n\n' +
+    'Run ' + run.id + (run.layer === '' ? '' : ', in layer ' + run.layer + ',') + ' waits on your answer to ' + id + '. ' + text + '\n\n' +
     (about === 'then'
       ? 'Answer retry (' + pass.stage + ' sends it back to ' + (back?.to ?? 'the earlier stage') + ' once more), continue (the run goes on past ' + pass.stage + ', and what is left reaches you in its last message) or stop (the run ends here). Ask the person unless they already said, then call mcp__atelier__answer with question_id "' + id + '" and an answer that starts with that word; what follows it goes to the teams with a retry.'
       : 'Ask the person, then call mcp__atelier__answer with question_id "' + id + '" and their decisions: they go on with the run, to the stages after ' + pass.stage + (back === null ? '' : ' and back to ' + back.to + ' with what is to fix') + '.')
   const given = await tell($, run.id, id, [['Message to the design lead', message]])
 
-  await mutate($, (held, at) => logged(held, at, id + ' asked: ' + text.slice(0, 120), given))
+  await mutate($, run.id, (held, at) => logged(held, at, id + ' asked: ' + text.slice(0, 120), given))
   outbox.push(message)
 }
 
 /**
- * Ends the run, once: every pass is over, its last message goes to the
- * design lead and into report.md, and every call of an orchestrator that
- * waits is freed. why says why it stopped; empty when it is done.
+ * Ends one run, once: every pass is over, its last message goes to the
+ * design lead and into report.md, and every call of its orchestrators that
+ * waits is freed. The other runs go on. why says why it stopped; empty when
+ * it is done.
  */
-const finish = async ($: Api, phase: 'done' | 'stopped', why: string): Promise<void> => {
+const finish = async ($: Api, runId: string, phase: 'done' | 'stopped', why: string): Promise<void> => {
   const at = await $.clock.now()
   const seen: { run: Run | null } = { run: null }
 
-  await update($, runAtom, run => {
-    if (run === null || run.phase !== 'running') {
+  await update($, runsAtom, runs => keptOf(runs.map(run => {
+    if (run.id !== runId || run.phase !== 'running') {
       return run
     }
 
@@ -1251,7 +1782,7 @@ const finish = async ($: Api, phase: 'done' | 'stopped', why: string): Promise<v
     )
 
     return seen.run
-  })
+  })))
 
   const run = seen.run
 
@@ -1260,36 +1791,53 @@ const finish = async ($: Api, phase: 'done' | 'stopped', why: string): Promise<v
   }
 
   const path = RUNS + '/' + run.id + '/report.md'
-  const message = endMessage(run, why, path)
+  // A run in a layer: its work committed there when it is done, and said so.
+  const message = endMessage(run, why, path, run.layer === '' ? '' : await closeLayer($, run))
 
-  await $.fs.write(path, '# Run ' + run.id + '\n\n' + message + '\n').catch(() => undefined)
+  await $.fs.write(inSession(path), '# Run ' + run.id + '\n\n' + message + '\n').catch(() => undefined)
   const given = await tell($, run.id, 'last message', [['Message to the design lead', message]])
 
-  await mutate($, (held, now) => logged(held, now, 'last message sent to the design lead', given))
+  await mutate($, run.id, (held, now) => logged(held, now, 'last message sent to the design lead', given))
   outbox.push(message)
 
-  // Every call of an orchestrator that waits ends: it reads the stop.
-  for (const [id, resolve] of [...reportWaiters]) {
-    reportWaiters.delete(id)
-    resolve({ status: 'stopped', text: '' })
+  // The agents of this run not started or woken yet are not: the run is over.
+  for (let job = takeFor(spawnQueue, run.id); job !== undefined; job = takeFor(spawnQueue, run.id)) {
+    job.settle({ deny: 'the run ended first' })
   }
 
-  for (const [id, resolve] of [...answerWaiters]) {
-    answerWaiters.delete(id)
-    resolve(phase === 'stopped' ? STOPPED : OVER)
+  for (let job = takeFor(wakeQueue, run.id); job !== undefined; job = takeFor(wakeQueue, run.id)) {
+    job.settle(false)
   }
 
-  void refreshChanges($).catch(() => undefined)
+  // Every call of this run's orchestrators that waits ends: it reads the stop. Another run's waits on.
+  for (const [id, waiter] of [...reportWaiters]) {
+    if (waiter.run === run.id) {
+      reportWaiters.delete(id)
+      waiter.resolve({ status: 'stopped', text: '' })
+    }
+  }
+
+  for (const [id, waiter] of [...answerWaiters]) {
+    if (waiter.run === run.id) {
+      answerWaiters.delete(id)
+      waiter.resolve(phase === 'stopped' ? STOPPED : OVER)
+    }
+  }
+
+  void refreshChanges($, run.id).catch(() => undefined)
 }
 
-/** Resolves with the agent's next report, or with a timeout once the team's wait is over. */
-const waitReport = ($: Api, agentId: string): Promise<Report> => {
+/** Resolves with the next report of an agent of a run, or with a timeout once the team's wait is over. */
+const waitReport = ($: Api, runId: string, agentId: string): Promise<Report> => {
   const stop = new AbortController()
 
   const waiting = new Promise<Report>(resolve => {
-    reportWaiters.set(agentId, report => {
-      stop.abort()
-      resolve(report)
+    reportWaiters.set(agentId, {
+      run: runId,
+      resolve: report => {
+        stop.abort()
+        resolve(report)
+      },
     })
     $.clock.sleep(config.agentTimeoutMinutes * 60_000, { signal: stop.signal }).then(
       () => {
@@ -1471,7 +2019,27 @@ const configBrief = (): string => [...configLines(false), testsLine()].join('\n'
 const passWords = (pass: Pass): string =>
   pass.stage + ' ' + (pass.state === 'over' || pass.state === 'closed' ? (pass.outcome !== '' ? pass.outcome : pass.verdict === null ? 'cut short' : pass.verdict) : pass.state === 'asking' ? 'waiting on an answer' : 'at work')
 
-const statusText = (isEnabled: boolean, focus: Focus | null, run: Run | null, design: readonly Worker[], now: number): string => {
+/** Where a run stands, in full: its stages so far, its tasks, its tests, its agents and its questions. */
+const runLines = (run: Run, now: number): string[] => {
+  const running = run.workers.filter(worker => worker.status === 'running')
+
+  return [
+    'Run ' + run.id + ' (' + run.specPath + ')' + (run.layer === '' ? '' : ', in layer ' + run.layer + ' on the branch ' + run.branch) + ': ' + (run.phase === 'running' ? 'at ' : '') + whereOf(run) + ', started ' + ago(now - run.startedAt) + ' ago.',
+    ...(run.passes.length === 0 ? [] : ['  So far: ' + run.passes.map(passWords).join('; ') + '.']),
+    ...run.tasks.map(
+      task =>
+        '  ' + task.id + ' ' + task.title + ': ' + columnOf(task) + ' (' +
+        Object.entries(task.sides).map(([team, side]) => team + ' ' + side).join(', ') + ', ' + task.verdict +
+        (task.rounds > 0 ? ', ' + plural(task.rounds, 'round') + ' of feedback' : '') + ')' + (task.note === '' ? '' : ' - ' + task.note),
+    ),
+    ...(run.tests === null ? [] : ['  Last tests: ' + (run.tests.exitCode === null ? 'did not finish' : 'exit ' + run.tests.exitCode) + ', ' + ago(now - run.tests.at) + ' ago.']),
+    '  Agents running: ' + (running.length === 0 ? 'none' : running.map(worker => worker.label).join(', ')) + '.',
+    ...run.questions.filter(item => item.answer === null).map(question => '  Question ' + question.id + ' waits for an answer: ' + question.text),
+  ]
+}
+
+/** What the status says: the stack, each run under way, then the last run that ended, in short. */
+const statusText = (isEnabled: boolean, focus: Focus | null, runs: readonly Run[], design: readonly Worker[], now: number, stack: readonly string[] = []): string => {
   const lines = [
     isEnabled ? IS_ON : 'atelier is off. /atelier on turns it on for this session.',
     'Subject: ' + (focus === null ? 'none set' : subjectOf(focus)),
@@ -1482,6 +2050,7 @@ const statusText = (isEnabled: boolean, focus: Focus | null, run: Run | null, de
       config.teams
         .map(team => team.name + ' (' + team.stage + ', ' + (!isInForce(team) ? 'off' : team.min + '-' + team.max + (writes(team) ? ', writes' : ', reads')) + (team.model === '' ? '' : ', ' + team.model) + ', ' + team.effort + ')')
         .join('; '),
+    ...stack,
   ]
   const reading = design.filter(agent => agent.status === 'running').length
 
@@ -1489,33 +2058,29 @@ const statusText = (isEnabled: boolean, focus: Focus | null, run: Run | null, de
     lines.push(plural(reading, 'agent') + ' reading the design.')
   }
 
-  if (run === null) {
+  const going = underWay(runs)
+  const ended = runs.filter(run => run.phase !== 'running').at(-1)
+
+  if (runs.length === 0) {
     lines.push('No run yet.')
 
     return lines.join('\n')
   }
 
   lines.push(
-    'Run ' + run.id + ' (' + run.specPath + '): ' + (run.phase === 'running' ? 'at ' : '') + whereOf(run) + ', started ' + ago(now - run.startedAt) + ' ago.',
-    ...(run.passes.length === 0 ? [] : ['  So far: ' + run.passes.map(passWords).join('; ') + '.']),
-    ...run.tasks.map(
-      task =>
-        '  ' + task.id + ' ' + task.title + ': ' + columnOf(task) + ' (' +
-        Object.entries(task.sides).map(([team, side]) => team + ' ' + side).join(', ') + ', ' + task.verdict +
-        (task.rounds > 0 ? ', ' + plural(task.rounds, 'round') + ' of feedback' : '') + ')' + (task.note === '' ? '' : ' - ' + task.note),
-    ),
+    going.length === 0 ? 'No run is under way.' : plural(going.length, 'run') + ' under way, ' + config.maxRuns + ' at most at once (max_runs):',
+    ...going.flatMap(run => runLines(run, now)),
   )
 
-  if (run.tests !== null) {
-    lines.push('Last tests: ' + (run.tests.exitCode === null ? 'did not finish' : 'exit ' + run.tests.exitCode) + ', ' + ago(now - run.tests.at) + ' ago.')
-  }
+  if (ended !== undefined) {
+    const green = ended.tasks.filter(task => task.verdict === 'green').length
 
-  const running = run.workers.filter(worker => worker.status === 'running')
-
-  lines.push('Agents running: ' + (running.length === 0 ? 'none' : running.map(worker => worker.label).join(', ')) + '.')
-
-  for (const question of run.questions.filter(item => item.answer === null)) {
-    lines.push('Question ' + question.id + ' waits for an answer: ' + question.text)
+    lines.push(
+      'The last run that ended:',
+      'Run ' + ended.id + ' (' + ended.specPath + ')' + (ended.layer === '' ? '' : ', in layer ' + ended.layer + ' on the branch ' + ended.branch) + ': ' + whereOf(ended) + ', started ' + ago(now - ended.startedAt) + ' ago.',
+      ...(ended.passes.length === 0 ? [] : ['  So far: ' + ended.passes.map(passWords).join('; ') + '.']),
+      ...(ended.tasks.length === 0 ? [] : ['  ' + green + ' of ' + plural(ended.tasks.length, 'task') + ' green: ' + ended.tasks.map(task => task.id + ' ' + columnOf(task)).join(', ') + '.']),
+    )
   }
 
   lines.push('Board: ' + BOARD_PATH + ' (/atelier board opens it).')
@@ -1523,8 +2088,15 @@ const statusText = (isEnabled: boolean, focus: Focus | null, run: Run | null, de
   return lines.join('\n')
 }
 
+/** The status as it stands now, for the command and the lead's tool alike. */
+const statusOf = async ($: Api, now: number): Promise<string> => {
+  const runs = await read($, runsAtom)
+
+  return statusText(await read($, enabledAtom), await read($, focusAtom), runs, await read($, designAtom), now, await stackLines($, runs))
+}
+
 const USAGE = [
-  'Usage: /atelier on | off | status | board | focus [#ref] [title] | init | edit | use [name] | save [name] | reload | stop',
+  'Usage: /atelier on | off | status | board | focus [#ref] [title] | init | edit | use [name] | save [name] | reload | stop [run|layer|all] | drop <layer> [force]',
   '  on      the main loop becomes the design lead for this session',
   '  board   opens the run\'s board in the browser',
   '  focus   sets what the band shows as the subject; alone, clears it',
@@ -1533,7 +2105,8 @@ const USAGE = [
   '  use     lists your global configs; use <name> makes one the config of this repository, in every worktree that has no file of its own',
   '  save    save <name> keeps this project\'s config as a global one and uses it for this repository; with no project file, writes a starter',
   '  reload  reads the config again',
-  '  stop    stops the run: its last message reaches the design lead, and an orchestrator at work ends at its next tool call',
+  '  stop    stops the run under way; with several, stop <run id or layer> stops one, stop all stops them all, and stop alone lists them. The last message of each reaches the design lead; an orchestrator at work ends at its next tool call',
+  '  drop    drop <layer> removes the worktree of a layer of the stack, after its teardown, and keeps its branch; force removes it with uncommitted changes',
 ].join('\n')
 
 /** Where the orchestrator that calls one of its tools works: its run, the pass under way and its stage. */
@@ -1541,10 +2114,11 @@ type Seat = { run: Run; pass: Pass; stage: StageDef }
 
 /** The orchestrator's seat, while its stage is the one at work; else why it may not act. */
 const seatOf = async ($: Api, agentId: string | undefined): Promise<Seat | string> => {
-  const run = await read($, runAtom)
+  // Its run is the one whose orchestrators hold its id.
+  const run = (await read($, runsAtom)).find(item => item.workers.some(worker => worker.id === agentId && worker.team === 'orchestrator'))
   const caller = run?.workers.find(worker => worker.id === agentId && worker.team === 'orchestrator')
 
-  if (run === null || agentId === undefined || caller === undefined) {
+  if (run === undefined || agentId === undefined || caller === undefined) {
     return 'Only the orchestrator of a stage of a run calls this tool.'
   }
 
@@ -1560,11 +2134,17 @@ const seatOf = async ($: Api, agentId: string | undefined): Promise<Seat | strin
     : { run, pass, stage }
 }
 
-const readSpec = async ($: Api, run: Run): Promise<string> => {
+/**
+ * The spec of a run, read in the session's folder, where it is. An agent of a
+ * run in a worktree is given its absolute path: the file is not in the worktree.
+ */
+const readSpec = async ($: Api, run: Run): Promise<Spec> => {
+  const path = run.cwd === '' || run.specPath.startsWith('/') ? run.specPath : normalize(rootOf() + '/' + run.specPath)
+
   try {
-    return await $.fs.read(run.specPath)
+    return { text: await $.fs.read(inSession(run.specPath)), path }
   } catch {
-    return '(the spec at ' + run.specPath + ' could not be read)'
+    return { text: '(the spec at ' + path + ' could not be read)', path }
   }
 }
 
@@ -1572,23 +2152,24 @@ const readSpec = async ($: Api, run: Run): Promise<string> => {
 const runAgent = async ($: Api, seat: Seat, team: Team, label: string, taskIds: readonly string[], prompt: string): Promise<string> => {
   const { run, pass } = seat
   const ids = [...taskIds]
-  const started = await startAgent({
+  const started = await startAgent(run.id, {
     type: 'atelier:' + agentName(team),
     description: 'atelier ' + label + (ids.length === 0 ? '' : ' on ' + ids.join(', ')) + ' (' + run.id + ')',
     prompt,
+    cwd: run.cwd,
   })
   const agentId = started.agentId
 
   if (agentId === undefined) {
-    await mutate($, (current, at) => logged(withSide(current, team.name, ids, 'failed'), at, label + ' did not start'))
+    await mutate($, run.id, (current, at) => logged(withSide(current, team.name, ids, 'failed'), at, label + ' did not start'))
 
     return reportBlock(label, ids, { status: 'failed', text: 'did not start: ' + started.deny })
   }
 
-  const waiting = waitReport($, agentId)
+  const waiting = waitReport($, run.id, agentId)
   const given = await tell($, run.id, label, [['Instructions', teamPrompt(team, config)], ['Message', prompt]])
 
-  await mutate($, (current, at) =>
+  await mutate($, run.id, (current, at) =>
     logged(
       {
         ...withSide(current, team.name, ids, 'working'),
@@ -1600,9 +2181,17 @@ const runAgent = async ($: Api, seat: Seat, team: Team, label: string, taskIds: 
     ),
   )
 
+  // The run ended while the agent was being started: its end freed the waits before this one, and frees this one too.
+  const waiter = reportWaiters.get(agentId)
+
+  if (waiter !== undefined && (await read($, runsAtom)).find(item => item.id === run.id)?.phase !== 'running') {
+    reportWaiters.delete(agentId)
+    waiter.resolve({ status: 'stopped', text: '' })
+  }
+
   const report = await held($, waiting)
 
-  await mutate($, current => withSide(current, team.name, ids, sideAfter(report)))
+  await mutate($, run.id, current => withSide(current, team.name, ids, sideAfter(report)))
 
   return reportBlock(label, ids, report)
 }
@@ -1669,6 +2258,10 @@ const upgraded = (stored: Run, at: number): Run => {
     workers: stored.workers.map(worker => ({ ...worker, pass: 0, report: '' })),
     tests: stored.tests === null ? null : { at: stored.tests.at, command: stored.tests.command, exitCode: stored.tests.exitCode },
     base: stored.base ?? null,
+    // Before worktrees: it worked in the session's folder.
+    layer: '',
+    cwd: '',
+    branch: '',
   }
 
   return isUnderWay
@@ -1676,55 +2269,95 @@ const upgraded = (stored: Run, at: number): Run => {
     : run
 }
 
-/** The team that writes an agent of the run under way works for, when it is one: the path guard holds it to its files. */
-const crewOf = async ($: Api, agentId: string): Promise<{ team: Team; run: Run } | null> => {
-  const run = await read($, runAtom)
-  const worker = run?.workers.find(item => item.id === agentId)
-  const team = worker === undefined || worker.team === 'orchestrator' ? undefined : config.teams.find(item => item.name === worker.team)
+/**
+ * A run stored before 0.3.0 has no place: it worked in the session's
+ * folder. It reads so, with the rest of it as it was.
+ */
+const placed = (run: Run): Run => {
+  const stored = run as Partial<Run>
 
-  return run !== null && team !== undefined && writes(team) ? { team, run } : null
+  return typeof stored.layer === 'string' && typeof stored.cwd === 'string' && typeof stored.branch === 'string'
+    ? run
+    : { ...run, layer: stored.layer ?? '', cwd: stored.cwd ?? '', branch: stored.branch ?? '' }
 }
 
-/** The path as the project names it, links resolved where the file exists. */
-const projectPath = async ($: Api, path: string): Promise<string | null> => {
-  const cwd = await $.session.cwd()
+/**
+ * The path as folder names it, links resolved where the file exists, or
+ * where its folder does for a file not written yet; null when it is
+ * outside. A relative path is folder's.
+ */
+const pathIn = async ($: Api, folder: string, path: string): Promise<string | null> => {
+  const full = path.startsWith('/') ? path : folder.replace(/\/+$/, '') + '/' + path
+  const real = async (name: string): Promise<string | undefined> => (await $.fs.stat(name, { resolve: true }).catch(() => undefined))?.realPath
+  const root = await real(folder)
+  const at = full.lastIndexOf('/')
+  const target = (await real(full)) ?? (at <= 0 ? undefined : await real(full.slice(0, at)).then(parent => (parent === undefined ? undefined : parent + full.slice(at))))
 
-  try {
-    const [root, target] = await Promise.all([$.fs.stat(cwd, { resolve: true }), $.fs.stat(path, { resolve: true })])
-
-    if (root.realPath !== undefined && target.realPath !== undefined) {
-      return relativeTo(root.realPath, target.realPath)
-    }
-  } catch {
-    // A file not written yet has no real path: its spelling is judged.
-  }
-
-  return relativeTo(cwd, path)
+  // Neither has a real path: the spelling is judged.
+  return root !== undefined && target !== undefined ? relativeTo(root, target) : relativeTo(folder, full)
 }
+
+/**
+ * The file tools whose asks atelier answers for a run's agents, with the key
+ * of their input that names the path. Glob and Grep with none search the
+ * agent's folder.
+ */
+const FILE_ASKS: Readonly<Record<string, { key: string; isWrite: boolean; isOptional: boolean }>> = {
+  Read: { key: 'file_path', isWrite: false, isOptional: false },
+  Glob: { key: 'path', isWrite: false, isOptional: true },
+  Grep: { key: 'path', isWrite: false, isOptional: true },
+  Edit: { key: 'file_path', isWrite: true, isOptional: false },
+  Write: { key: 'file_path', isWrite: true, isOptional: false },
+  NotebookEdit: { key: 'notebook_path', isWrite: true, isOptional: false },
+}
+
+/**
+ * The permission modes that accept an edit without asking: acceptEdits, and
+ * bypassPermissions. Under default and plan the person asked to be asked;
+ * dontAsk refuses what no rule allowed, and auto has its classifier judge:
+ * an allow of atelier's would overrule either.
+ */
+const ACCEPTS_EDITS: readonly string[] = ['acceptEdits', 'bypassPermissions']
 
 
 export const register: Register = on => {
   on('session.start', async ($, e, next) => {
+    // Before anything else: every path and process of the module is the session's folder's.
+    const folder = e.cwd !== '' ? e.cwd : await $.session.cwd()
+
+    sessionFolder = folder.length > 1 ? folder.replace(/\/+$/, '') : folder
     await $.command.register({
       name: 'atelier',
-      description: 'Turn the software factory on or off, open its board, set the subject, edit its workflow, stop a run',
-      argumentHint: '[on|off|status|board|focus|init|edit|use|save|reload|stop]',
+      description: 'Turn the software factory on or off, open its board, set the subject, edit its workflow, stop a run, drop a layer',
+      argumentHint: '[on|off|status|board|focus|init|edit|use|save|reload|stop|drop]',
     })
     // A session with atelier off does not go through the project's files.
     await loadConfig($, await read($, enabledAtom))
     await registerAgents($)
     const at = await $.clock.now()
 
-    await update($, runAtom, run => (run === null || !isOld(run) ? run : upgraded(run, at)))
+    // The one run an earlier version stored becomes the first of the runs.
+    const stored = await read($, oldRunAtom)
+
+    if (stored !== null) {
+      await update($, runsAtom, runs => (runs.some(run => run.id === stored.id) ? runs : [...runs, stored]))
+      await update($, oldRunAtom, () => null)
+    }
+
+    await update($, runsAtom, runs => keptOf(runs.map(run => (isOld(run) ? upgraded(run, at) : placed(run)))))
+    // The next question's id follows every one the runs hold.
+    const numbers = (await read($, runsAtom)).flatMap(run => run.questions.map(question => Number.parseInt(question.id.replace(/^\D+/, ''), 10) || 0))
+
+    await update($, askedAtom, count => Math.max(count, ...numbers))
     // The one place agents are started, the lead is written to and the run
     // moves on from: see drain and advance.
     $.clock.every(250, () => {
       void drain($)
       void advance($)
     })
-    // While a run is under way, the board follows what it changes.
+    // While runs are under way, the board follows what each changes.
     $.clock.every(10_000, () => {
-      void refreshChanges($, true).catch(() => undefined)
+      void refreshRuns($).catch(() => undefined)
     })
 
     // The design lead's tools: behind ToolSearch, so a session with atelier
@@ -1744,7 +2377,7 @@ export const register: Register = on => {
     })
     await $.tool.register({
       name: 'start',
-      description: 'Starts an atelier run from a spec the person has agreed to. The run goes through the stages of the workflow in their order, the atelier moving it from one to the next: a stage with an orchestrator, which dispatches its teams on the tasks; a stage whose teams all work at once on the same input; a command, such as the tests. A stage may send the run back to an earlier one with what it found to fix. Takes the tasks where a stage with an orchestrator has teams that write, and the spec alone otherwise. Returns as soon as the run has started; it goes on in the background.',
+      description: 'Starts an atelier run from a spec the person has agreed to. The run goes through the stages of the workflow in their order, the atelier moving it from one to the next: a stage with an orchestrator, which dispatches its teams on the tasks; a stage whose teams all work at once on the same input; a command, such as the tests. A stage may send the run back to an earlier one with what it found to fix. Takes the tasks where a stage with an orchestrator has teams that write, and the spec alone otherwise. Inside a git repository the run works in a layer of the session\'s stack: a git worktree and a branch of its own, new unless layer names one to work in again. Several runs may be under way at once, one per layer, up to max_runs; a layer whose run is under way takes no second one. Returns as soon as the run has started; it goes on in the background.',
       inputSchema: {
         type: 'object',
         properties: {
@@ -1768,6 +2401,14 @@ export const register: Register = on => {
               additionalProperties: false,
             },
           },
+          on: {
+            type: 'string',
+            description: 'Inside a git repository: the layer of the stack the new run\'s layer is stacked on, by its name, or base for the session\'s own branch. Default: the layer made last in this session; base when there is none. Not with layer.',
+          },
+          layer: {
+            type: 'string',
+            description: 'The name of a layer of the stack to work in again, to fix it: the run works in that layer\'s worktree and on its branch, and makes no new layer. Not with on.',
+          },
         },
         required: ['spec_path'],
         additionalProperties: false,
@@ -1775,12 +2416,12 @@ export const register: Register = on => {
     })
     await $.tool.register({
       name: 'status',
-      description: 'Says where atelier stands: the subject, the stage the run is at and a return under way, each task, the agents running and the questions waiting.',
+      description: 'Says where atelier stands: the subject, the stack, then each run under way (the stage it is at and a return under way, each task, the agents running and the questions waiting), then the last run that ended.',
       inputSchema: { type: 'object', properties: {}, additionalProperties: false },
     })
     await $.tool.register({
       name: 'answer',
-      description: 'Answers a question of the run by its id: one an orchestrator sent up, which it waits on, or one the run itself asks, which it waits on before it goes on.',
+      description: 'Answers a question of a run by its id, whichever run asked it: one an orchestrator sent up, which it waits on, or one the run itself asks, which it waits on before it goes on.',
       inputSchema: {
         type: 'object',
         properties: { question_id: { type: 'string' }, answer: { type: 'string' } },
@@ -1883,8 +2524,7 @@ export const register: Register = on => {
   on('command.run', { command: 'atelier' }, async ($, e) => {
     const [verb = '', ...rest] = e.args.trim().split(/\s+/)
     const now = await $.clock.now()
-    const status = async (): Promise<string> =>
-      statusText(await read($, enabledAtom), await read($, focusAtom), await read($, runAtom), await read($, designAtom), now)
+    const status = (): Promise<string> => statusOf($, now)
 
     if (verb === 'on') {
       await loadConfig($)
@@ -1912,9 +2552,9 @@ export const register: Register = on => {
     }
 
     if (verb === 'board') {
-      await refreshChanges($).catch(() => undefined)
+      await refreshRuns($, true).catch(() => undefined)
       await publish($)
-      const path = (await $.session.cwd()) + '/' + BOARD_PATH
+      const path = inSession(BOARD_PATH)
 
       try {
         // Left running behind the shell, its output dropped, so the call does
@@ -1940,16 +2580,16 @@ export const register: Register = on => {
       const found = await scanProject($).catch(() => [])
       const source = template(found)
       const isForced = rest[0] === 'force'
-      const isWritten = isForced ? true : (await $.fs.write(CONFIG_PATH, source, { ifVersion: 0 })).isSet
+      const isWritten = isForced ? true : (await $.fs.write(inSession(CONFIG_PATH), source, { ifVersion: 0 })).isSet
       const seen = found.length === 0
         ? 'No toolchain was recognised in this project'
         : 'Found here: ' + found.map(toolchain => placeOf(toolchain) + ' (' + toolchain.manifest + ')').join('; ')
 
       if (isForced) {
-        await $.fs.write(CONFIG_PATH, source)
+        await $.fs.write(inSession(CONFIG_PATH), source)
       }
 
-      await $.fs.write(DIR + '/.gitignore', 'runs/\n', { ifVersion: 0 })
+      await $.fs.write(inSession(DIR + '/.gitignore'), 'runs/\n', { ifVersion: 0 })
       await loadConfig($)
       await registerAgents($)
 
@@ -1968,7 +2608,7 @@ export const register: Register = on => {
       // A server started before holds a start document that may be stale: it makes way.
       stopEditor()
 
-      const cwd = await $.session.cwd()
+      const cwd = inSession('')
       const found = await scanProject($).catch(() => [])
       const init = template(found)
       let version = ''
@@ -2076,7 +2716,7 @@ export const register: Register = on => {
       // project; a starter where there is no file, or nothing of the kind in it.
       const target = name === '' ? 'default' : name
       const path = dir + '/' + target + '.yml'
-      const own = await $.fs.read(CONFIG_PATH).catch(() => null)
+      const own = await $.fs.read(inSession(CONFIG_PATH)).catch(() => null)
       const kept = own === null ? null : portable(parseConfig(own).config)
       const source = kept ?? GLOBAL_TEMPLATE
       const isForced = rest.includes('force')
@@ -2119,15 +2759,112 @@ export const register: Register = on => {
     }
 
     if (verb === 'stop') {
-      const run = await read($, runAtom)
+      const going = underWay(await read($, runsAtom))
+      const which = rest.join(' ')
+      const list = going.map(run => run.id + (run.layer === '' ? '' : ' (layer ' + run.layer + ')') + ', at ' + whereOf(run)).join('; ')
 
-      if (run === null || run.phase !== 'running') {
+      if (going.length === 0) {
         return { text: 'No run is under way.' }
       }
 
-      await finish($, 'stopped', 'the person stopped it')
+      // With several under way, the person says which: by its id, by its layer, or all.
+      const chosen =
+        which === 'all' ? going : which === '' ? (going.length === 1 ? going : []) : going.filter(run => run.id === which || (run.layer !== '' && run.layer === which))
 
-      return { text: 'Run ' + run.id + ' is stopped: its last message goes to the design lead. An orchestrator at work ends at its next tool call; an agent mid-task finishes its turn.' }
+      if (chosen.length === 0) {
+        return {
+          text:
+            (which === '' ? plural(going.length, 'run') + ' are under way: ' : 'No run under way is "' + which + '". Under way: ') + list +
+            '. /atelier stop <run id or layer> stops one, /atelier stop all stops them all.',
+        }
+      }
+
+      for (const run of chosen) {
+        await finish($, run.id, 'stopped', 'the person stopped it')
+      }
+
+      return {
+        text:
+          (chosen.length === 1
+            ? 'Run ' + chosen.map(run => run.id).join('') + ' is stopped: its last message goes to the design lead.'
+            : 'Runs ' + chosen.map(run => run.id).join(', ') + ' are stopped: the last message of each goes to the design lead.') +
+          ' An orchestrator at work ends at its next tool call; an agent mid-task finishes its turn.',
+      }
+    }
+
+    if (verb === 'drop') {
+      const name = rest[0] === undefined || rest[0] === 'force' ? '' : rest[0]
+      const isForced = rest.slice(1).includes('force')
+      const stack = await read($, stackAtom)
+      const layer = stack.find(item => item.name === name)
+      const names = stack.length === 0 ? 'This session\'s stack has no layer.' : 'The layers of this session\'s stack: ' + stack.map(item => item.name).join(', ') + '.'
+
+      if (layer === undefined) {
+        return { text: (name === '' ? 'Usage: /atelier drop <layer> [force]. ' : 'There is no layer "' + name + '". ') + names }
+      }
+
+      const run = underWay(await read($, runsAtom)).find(item => item.layer === layer.name)
+
+      if (run !== undefined) {
+        return { text: 'Run ' + run.id + ' is under way in layer ' + layer.name + ': nothing was removed. /atelier stop ' + layer.name + ' stops it first.' }
+      }
+
+      const above = stack.filter(item => item.on === layer.name).map(item => item.name)
+
+      if (above.length > 0) {
+        return { text: 'Layer ' + layer.name + ' has ' + above.join(', ') + ' stacked on it: nothing was removed. Drop ' + (above.length === 1 ? 'that layer' : 'those layers') + ' first.' }
+      }
+
+      const out = async (): Promise<void> => {
+        await update($, stackAtom, list => list.filter(item => item.name !== layer.name))
+        void publish($)
+      }
+      const tree = await treeOf($, layer)
+
+      // A worktree removed by hand: git forgets it, and so does the stack.
+      if (tree === undefined || tree.isGone) {
+        await git($, ['worktree', 'prune'])
+        await out()
+
+        return { text: 'The worktree of layer ' + layer.name + ' at ' + layer.path + ' was already gone: the layer is out of the stack, and its branch ' + layer.branch + ' is kept.' }
+      }
+
+      if (!isForced) {
+        const left = await uncommitted($, layer.path)
+
+        if (left === null || left > 0) {
+          return {
+            text:
+              (left === null ? 'git could not read the state of ' + layer.path : 'The worktree of layer ' + layer.name + ' at ' + layer.path + ' has ' + plural(left, 'uncommitted change')) +
+              ': nothing was removed. Commit what is to keep there, or /atelier drop ' + layer.name + ' force removes the worktree as it is.',
+          }
+        }
+      }
+
+      if (config.worktree.teardown !== '') {
+        const down = await hook($, config.worktree.teardown, layer.path, {
+          layer: layer.name,
+          branch: layer.branch,
+          base: layer.base,
+          worktree: layer.path,
+          run: layer.runs.at(-1) ?? '',
+          root: rootOf(),
+        })
+
+        if (down.exitCode !== 0 && !isForced) {
+          return { text: 'worktree.teardown failed in ' + layer.path + ', so the worktree was not removed; /atelier drop ' + layer.name + ' force removes it anyway' + failed(down) }
+        }
+      }
+
+      const removed = await git($, ['worktree', 'remove', ...(isForced ? ['--force'] : []), tree.path], '', config.worktree.timeoutSeconds * 1000)
+
+      if (removed.exitCode !== 0) {
+        return { text: 'git worktree remove ' + layer.path + ' failed, and layer ' + layer.name + ' stays in the stack' + failed(removed) }
+      }
+
+      await out()
+
+      return { text: 'Layer ' + layer.name + ' is dropped: its worktree at ' + layer.path + ' is removed, and its branch ' + layer.branch + ' is kept.' }
     }
 
     return { text: verb === '' || verb === 'status' ? await status() : USAGE }
@@ -2148,7 +2885,7 @@ export const register: Register = on => {
     }
 
     const isBriefed = await read($, briefedAtom)
-    const note = isBriefed ? leadReminder(await read($, runAtom), await read($, focusAtom), config) : leadBrief(config)
+    const note = isBriefed ? leadReminder(await read($, runsAtom), await read($, focusAtom), config) : leadBrief(config)
 
     if (!isBriefed) {
       await update($, briefedAtom, () => true)
@@ -2184,142 +2921,202 @@ export const register: Register = on => {
   })
 
   on('tool.call', { tool: 'mcp__atelier__status' }, async $ => ({
-    result: statusText(await read($, enabledAtom), await read($, focusAtom), await read($, runAtom), await read($, designAtom), await $.clock.now()),
+    result: await statusOf($, await $.clock.now()),
   }))
 
 
   // Starting a run goes through the permission check as any tool that
   // writes does: the person sees the run being launched.
-  on('tool.run', { tool: 'mcp__atelier__start' }, async ($, e) => {
-    const input = e as unknown as Record<string, unknown>
+  on('tool.run', { tool: 'mcp__atelier__start' }, ($, e) =>
+    oneAtATime(async () => {
+      const input = e as unknown as Record<string, unknown>
 
-    if (e.agentId !== undefined) {
-      return { deny: 'Only the design lead starts a run.' }
-    }
-
-    if (!(await read($, enabledAtom))) {
-      return { deny: 'atelier is off in this session: the person turns it on with /atelier on.' }
-    }
-
-    const current = await read($, runAtom)
-
-    if (current !== null && current.phase === 'running') {
-      return { deny: 'Run ' + current.id + ' is still under way, at ' + whereOf(current) + '. Wait for its last message, or have the person stop it with /atelier stop.' }
-    }
-
-    // A run reads the project's YAML as it starts.
-    await loadConfig($)
-    await registerAgents($)
-
-    // The stages it goes through, in order. With none, the workflow ends at design.
-    const order = runStagesOf(config)
-    const first = order[0]
-
-    if (first === undefined) {
-      return {
-        deny: 'This workflow ends at design: no stage follows it for a run to go through (' + CONFIG_PATH + ': stages, and the teams that are on). The spec settled with the person is its result, and there is nothing to start.',
+      if (e.agentId !== undefined) {
+        return { deny: 'Only the design lead starts a run.' }
       }
-    }
 
-    const idle = order.find(stage => stage.mode === 'command' && commandsOf(config, stage).length === 0)
-
-    if (idle !== undefined) {
-      return {
-        deny: 'The ' + idle.name + ' stage runs a command, and none is known: ' + (idle.isBuiltin && idle.name === 'tests' ? 'the project\'s test command goes in test.command' : 'its command goes in its run') + ' in ' + CONFIG_PATH + '. Ask the person which it is and have it written there, then start the run.',
+      if (!(await read($, enabledAtom))) {
+        return { deny: 'atelier is off in this session: the person turns it on with /atelier on.' }
       }
-    }
 
-    const specPath = text(input.spec_path)
-    let spec = ''
+      // Where in the stack: a new layer on another (on), or an existing one again (layer).
+      const asked = { on: text(input.on), layer: text(input.layer) }
 
-    try {
-      spec = await $.fs.read(specPath)
-    } catch {
-      return { deny: 'Cannot read the spec at "' + specPath + '". Write it first, then start the run.' }
-    }
+      if (asked.on !== '' && asked.layer !== '') {
+        return { deny: 'on and layer go apart: on stacks a new layer on another one, layer works in an existing layer again. Give one of them.' }
+      }
 
-    const takers = taskTeamsOf(config)
-    const listed = input.tasks
-    // A run where no stage hands out tasks takes the spec alone.
-    const parsed: TaskInput =
-      takers.length > 0
-        ? tasksOf(listed)
-        : listed === undefined || listed === null || (Array.isArray(listed) && listed.length === 0)
-          ? { tasks: [] }
-          : { problem: 'No stage of this workflow hands out tasks (its stages: ' + order.map(stage => stage.name).join(', ') + '): start the run with the spec alone, without tasks.' }
+      // A run reads the project's YAML as it starts.
+      await loadConfig($)
+      await registerAgents($)
 
-    if ('problem' in parsed) {
-      return { deny: parsed.problem }
-    }
+      const going = underWay(await read($, runsAtom))
+      const isStacked = await isStackable($)
+      // A run in the session's folder goes alone: a second one would share it.
+      const alone = isStacked ? going.find(run => run.cwd === '') : going[0]
+      const busy = going.find(run => asked.layer !== '' && run.layer === asked.layer)
 
-    // A min at the lead's stage is how many of the team's agents a spec must have been through.
-    const design = await read($, designAtom)
-    const owed = leadTeamsOf(config).find(team => design.filter(agent => agent.team === team.name && agent.status === 'done').length < team.min)
+      if (alone !== undefined) {
+        return {
+          deny:
+            'Run ' + alone.id + ' is still under way, at ' + whereOf(alone) + '. ' +
+            (alone.cwd === '' ? 'It works in the session\'s folder, and a second run would share it' : 'A new run would work in the session\'s folder (' + (config.worktree.enabled ? 'it is not in a git repository' : 'worktree.enabled is false') + ')') +
+            ': a run there goes alone. Wait for its last message, or have the person stop it with /atelier stop.',
+        }
+      }
 
-    if (owed !== undefined) {
-      return { deny: 'This project wants at least ' + plural(owed.min, 'agent') + ' of the ' + owed.name + ' team to have read a spec before a run starts (atelier:' + agentName(owed) + '). Dispatch them on ' + specPath + ', settle what they find with the person, then start the run.' }
-    }
+      if (busy !== undefined) {
+        return { deny: 'Run ' + busy.id + ' is under way in layer ' + busy.layer + ', at ' + whereOf(busy) + ', and a layer has one run at a time. Wait for its last message, have the person stop it with /atelier stop ' + busy.layer + ', or start this run in a layer of its own.' }
+      }
 
-    const at = await $.clock.now()
-    const slug = (specPath.split('/').at(-1) ?? 'run').replace(/\.[^.]*$/, '').replace(/[^A-Za-z0-9_-]+/g, '-').slice(0, 40)
-    const made: Run = {
-      id: (slug === '' ? 'run' : slug) + '-' + Math.round(at).toString(36),
-      specPath,
-      startedAt: at,
-      phase: 'running',
-      stage: first.name,
-      // The pipeline as it starts: the board shows it, and the run goes through it.
-      stages: config.stages,
-      passes: [],
-      returns: {},
-      granted: {},
-      returning: [],
-      tasks: parsed.tasks,
-      workers: [],
-      questions: [],
-      log: [{ at, text: parsed.tasks.length > 0 ? 'run started with ' + plural(parsed.tasks.length, 'task') : 'run started on the spec alone' }],
-      tests: null,
-      base: null,
-    }
+      if (going.length >= config.maxRuns) {
+        return {
+          deny:
+            plural(going.length, 'run') + ' under way, as many as max_runs allows (' + config.maxRuns + '): ' +
+            going.map(run => run.id + (run.layer === '' ? '' : ' in layer ' + run.layer) + ', at ' + whereOf(run)).join('; ') +
+            '. Wait for the last message of one, or have the person stop one with /atelier stop <run id or layer>.',
+        }
+      }
 
-    // What the working tree holds now: the board shows what the run changes from here.
-    await $.fs.write(DIR + '/.gitignore', 'runs/\n', { ifVersion: 0 }).catch(() => undefined)
-    made.base = await snapshot($, made.id, '')
-    changes = null
-    changesOf = ''
+      // The stages it goes through, in order. With none, the workflow ends at design.
+      const order = runStagesOf(config)
+      const first = order[0]
 
-    // It starts at its first stage, whatever its mode; the session's timer launches it.
-    await update($, runAtom, () => entered(made, first.name, at))
-    await update($, designAtom, () => [])
-    void publish($)
+      if (first === undefined) {
+        return {
+          deny: 'This workflow ends at design: no stage follows it for a run to go through (' + CONFIG_PATH + ': stages, and the teams that are on). The spec settled with the person is its result, and there is nothing to start.',
+        }
+      }
 
-    const commands = order.filter(stage => stage.mode === 'command').flatMap(stage => commandsOf(config, stage).map(command => stage.name + ': ' + command))
+      const idle = order.find(stage => stage.mode === 'command' && commandsOf(config, stage).length === 0)
 
-    return {
-      result: [
-        'Run ' + made.id + ' started ' + (made.tasks.length > 0 ? 'on ' + plural(made.tasks.length, 'task') : 'on the spec alone') + '. It goes through ' + order.map(stage => stage.name).join(', ') + ', starting with ' + first.name + '.',
-        commands.length === 0 ? '' : 'Commands: ' + commands.join(' ; '),
-        configProblems.length === 0 ? '' : 'Problems in ' + CONFIG_PATH + ': ' + configProblems.join('; '),
-        'It runs in the background. Tell the person it has started and that /atelier board opens the board, then end your turn: its questions and its last message reach you as messages, each starting a turn of yours. Do not wait on the run or ask its status in a loop.',
-      ]
-        .filter(line => line !== '')
-        .join('\n'),
-    }
-  })
+      if (idle !== undefined) {
+        return {
+          deny: 'The ' + idle.name + ' stage runs a command, and none is known: ' + (idle.isBuiltin && idle.name === 'tests' ? 'the project\'s test command goes in test.command' : 'its command goes in its run') + ' in ' + CONFIG_PATH + '. Ask the person which it is and have it written there, then start the run.',
+        }
+      }
+
+      const specPath = text(input.spec_path)
+      let spec = ''
+
+      try {
+        spec = await $.fs.read(inSession(specPath))
+      } catch {
+        return { deny: 'Cannot read the spec at "' + specPath + '". Write it first, then start the run.' }
+      }
+
+      const takers = taskTeamsOf(config)
+      const listed = input.tasks
+      // A run where no stage hands out tasks takes the spec alone.
+      const parsed: TaskInput =
+        takers.length > 0
+          ? tasksOf(listed)
+          : listed === undefined || listed === null || (Array.isArray(listed) && listed.length === 0)
+            ? { tasks: [] }
+            : { problem: 'No stage of this workflow hands out tasks (its stages: ' + order.map(stage => stage.name).join(', ') + '): start the run with the spec alone, without tasks.' }
+
+      if ('problem' in parsed) {
+        return { deny: parsed.problem }
+      }
+
+      // A min at the lead's stage is how many of the team's agents a spec must have been through.
+      const design = await read($, designAtom)
+      const owed = leadTeamsOf(config).find(team => design.filter(agent => agent.team === team.name && agent.status === 'done').length < team.min)
+
+      if (owed !== undefined) {
+        return { deny: 'This project wants at least ' + plural(owed.min, 'agent') + ' of the ' + owed.name + ' team to have read a spec before a run starts (atelier:' + agentName(owed) + '). Dispatch them on ' + specPath + ', settle what they find with the person, then start the run.' }
+      }
+
+      const at = await $.clock.now()
+      const slug = (specPath.split('/').at(-1) ?? 'run').replace(/\.[^.]*$/, '').replace(/[^A-Za-z0-9_-]+/g, '-').slice(0, 40)
+      const stem = (slug === '' ? 'run' : slug) + '-' + Math.round(at).toString(36)
+      // Two runs of one spec started in the same instant each have an id of their own.
+      const taken = new Set((await read($, runsAtom)).map(run => run.id))
+      const id = [stem, ...Array.from({ length: taken.size }, (_, index) => stem + '-' + (index + 2))].find(name => !taken.has(name)) ?? stem
+      // Its layer, made now where it is a new one: the last step before the run, once nothing else refuses it.
+      const where = await placeRun($, asked, id, specPath, at, isStacked)
+
+      if (typeof where === 'string') {
+        return { deny: where }
+      }
+
+      const layer = where.layer
+      const made: Run = {
+        id,
+        specPath,
+        startedAt: at,
+        phase: 'running',
+        stage: first.name,
+        // The pipeline as it starts: the board shows it, and the run goes through it.
+        stages: config.stages,
+        passes: [],
+        returns: {},
+        granted: {},
+        returning: [],
+        tasks: parsed.tasks,
+        workers: [],
+        questions: [],
+        log: [{ at, text: parsed.tasks.length > 0 ? 'run started with ' + plural(parsed.tasks.length, 'task') : 'run started on the spec alone' }],
+        tests: null,
+        base: null,
+        layer: layer?.name ?? '',
+        cwd: where.folder,
+        branch: layer?.branch ?? '',
+      }
+
+      // What the run's folder holds now: the board shows what the run changes from here.
+      await $.fs.write(inSession(DIR + '/.gitignore'), 'runs/\n', { ifVersion: 0 }).catch(() => undefined)
+      made.base = await snapshot($, made, '')
+      changesOf.delete(made.id)
+
+      if (layer !== null) {
+        await update($, stackAtom, list => (where.isNew ? [...list, layer] : list.map(item => (item.name === layer.name ? layer : item))))
+      }
+
+      // It starts at its first stage, whatever its mode; the session's timer launches it.
+      await update($, runsAtom, runs => keptOf([...runs, entered(made, first.name, at)]))
+      await update($, designAtom, () => [])
+      void publish($)
+
+      const commands = order.filter(stage => stage.mode === 'command').flatMap(stage => commandsOf(config, stage).map(command => stage.name + ': ' + command))
+
+      return {
+        result: [
+          'Run ' + made.id + ' started ' + (made.tasks.length > 0 ? 'on ' + plural(made.tasks.length, 'task') : 'on the spec alone') + '. It goes through ' + order.map(stage => stage.name).join(', ') + ', starting with ' + first.name + '.',
+          layer === null
+            ? ''
+            : where.isNew
+              ? 'It works in a new layer of the stack, ' + layer.name + ': a git worktree at ' + layer.path + ', on the branch ' + layer.branch + ', stacked on ' + belowOf(layer) + '. You stay in this folder.'
+              : 'It works in layer ' + layer.name + ' again: its worktree at ' + layer.path + ', on the branch ' + layer.branch + '.',
+          where.folder === '' || where.folder === layer?.path ? '' : 'Its folder there is ' + where.folder + ', as this one is of the repository.',
+          ...where.notes,
+          commands.length === 0 ? '' : 'Commands: ' + commands.join(' ; '),
+          configProblems.length === 0 ? '' : 'Problems in ' + CONFIG_PATH + ': ' + configProblems.join('; '),
+          'It runs in the background. Tell the person it has started and that /atelier board opens the board, then end your turn: its questions and its last message reach you as messages, each starting a turn of yours. Do not wait on the run or ask its status in a loop.',
+        ]
+          .filter(line => line !== '')
+          .join('\n'),
+      }
+    }),
+  )
 
   on('tool.call', { tool: 'mcp__atelier__answer' }, async ($, e) => {
     const input = e as unknown as Record<string, unknown>
     const id = text(input.question_id)
     const answer = text(input.answer)
-    const run = await read($, runAtom)
+    const runs = await read($, runsAtom)
+    // Its run is the one that asked it: an id is the session's alone.
+    const run = runs.find(item => item.questions.some(question => question.id === id))
     const question = run?.questions.find(item => item.id === id)
 
     if (e.agentId !== undefined) {
       return { deny: 'Only the design lead answers a question.' }
     }
 
-    if (run === null || question === undefined || answer === '') {
-      return { deny: 'No question has the id "' + id + '", or the answer is empty. Open: ' + (run?.questions.filter(item => item.answer === null).map(item => item.id).join(', ') || 'none') + '.' }
+    if (run === undefined || question === undefined || answer === '') {
+      const open = runs.flatMap(item => item.questions.filter(other => other.answer === null).map(other => other.id + ' (run ' + item.id + ')'))
+
+      return { deny: 'No question has the id "' + id + '", or the answer is empty. Open: ' + (open.join(', ') || 'none') + '.' }
     }
 
     if (question.answer !== null) {
@@ -2338,7 +3135,7 @@ export const register: Register = on => {
     // What follows the word of a retry goes with what the stage sends back.
     const note = about === 'then' ? answer.replace(/^\s*\S+[\s,.:;-]*/, '').trim() : answer
 
-    await mutate($, (held, at) => {
+    await mutate($, run.id, (held, at) => {
       const answered = logged({ ...held, questions: held.questions.map(item => (item.id === id ? { ...item, answer } : item)) }, at, id + ' answered' + (about === 'then' ? ': ' + choice : ''))
       const asking = held.passes.find(item => item.id === question.pass)
 
@@ -2369,14 +3166,14 @@ export const register: Register = on => {
       }
     }
 
-    const resolve = answerWaiters.get(id)
+    const waiter = answerWaiters.get(id)
 
-    if (resolve === undefined) {
+    if (waiter === undefined) {
       return { result: 'Recorded, but the orchestrator no longer waits on ' + id + ' (the run ended, or the mod was reloaded).' }
     }
 
     answerWaiters.delete(id)
-    resolve(answer)
+    waiter.resolve(answer)
 
     return { result: 'Sent to the orchestrator, which goes on.' }
   })
@@ -2532,17 +3329,17 @@ export const register: Register = on => {
     // A count of the rounds each task took, for the board; nothing caps it.
     const named = [...new Set(items.flatMap(item => (item.team !== undefined && writes(item.team) ? item.ids : [])))]
 
-    await mutate($, current => withTasks(current, named, task => ({ ...task, rounds: task.rounds + 1 })))
+    await mutate($, run.id, current => withTasks(current, named, task => ({ ...task, rounds: task.rounds + 1 })))
 
     const spec = await readSpec($, run)
     let made = 0
 
     /** Wakes one agent with the message, or starts a new one in its place when it cannot be woken. */
     const woken = async (team: Team, worker: Worker, ids: readonly string[], message: string, fresh: () => Promise<string>): Promise<string> => {
-      const waiting = waitReport($, worker.id)
+      const waiting = waitReport($, run.id, worker.id)
       const said = 'From the orchestrator' + (ids.length === 0 ? '' : ', on ' + ids.join(', ')) + ':\n\n' + message + '\n\nFix it, then report again as before.'
 
-      if (!(await wake(worker.id, said))) {
+      if (!(await wake(run.id, worker.id, said))) {
         reportWaiters.delete(worker.id)
         awaited.delete(worker.id)
 
@@ -2551,7 +3348,7 @@ export const register: Register = on => {
 
       const given = await tell($, run.id, worker.label, [['Message', said]])
 
-      await mutate($, (current, at) =>
+      await mutate($, run.id, (current, at) =>
         logged(
           {
             ...withSide(current, team.name, ids, 'working'),
@@ -2565,7 +3362,7 @@ export const register: Register = on => {
 
       const report = await held($, waiting)
 
-      await mutate($, current => withSide(current, team.name, ids, sideAfter(report)))
+      await mutate($, run.id, current => withSide(current, team.name, ids, sideAfter(report)))
 
       return reportBlock(worker.label, ids, report)
     }
@@ -2651,7 +3448,7 @@ export const register: Register = on => {
       return { deny: 'mark needs a task of this run (' + (run.tasks.map(task => task.id).join(', ') || 'none') + ') and a verdict: green, red or blocked.' }
     }
 
-    await mutate($, (current, at) =>
+    await mutate($, run.id, (current, at) =>
       logged(withTasks(current, [id], task => ({ ...task, verdict, note: text(input.note) })), at, id + ' marked ' + verdict),
     )
 
@@ -2673,12 +3470,12 @@ export const register: Register = on => {
       return { deny: 'escalate needs a question.' }
     }
 
-    const id = await addQuestion($, { text: question, about: 'escalate', pass: pass.id })
-    const answered = new Promise<string>(resolve => answerWaiters.set(id, resolve))
-    const asked = 'The ' + stage.name + ' orchestrator of run ' + run.id + ' has a question (' + id + ') and waits on the answer:\n\n' + question + '\n\nAnswer it yourself only if the spec or the person already settled it; otherwise ask the person. Then call mcp__atelier__answer with question_id "' + id + '".'
+    const id = await addQuestion($, run.id, { text: question, about: 'escalate', pass: pass.id })
+    const answered = new Promise<string>(resolve => answerWaiters.set(id, { run: run.id, resolve }))
+    const asked = 'The ' + stage.name + ' orchestrator of run ' + run.id + (run.layer === '' ? '' : ', in layer ' + run.layer + ',') + ' has a question (' + id + ') and waits on the answer:\n\n' + question + '\n\nAnswer it yourself only if the spec or the person already settled it; otherwise ask the person. Then call mcp__atelier__answer with question_id "' + id + '".'
     const given = await tell($, run.id, id, [['Message to the design lead', asked]])
 
-    await mutate($, (current, at) => logged(current, at, id + ' asked: ' + question.slice(0, 120), given))
+    await mutate($, run.id, (current, at) => logged(current, at, id + ' asked: ' + question.slice(0, 120), given))
 
     // A turn of the lead's own, once the session is idle; the orchestrator
     // waits on the answer meanwhile.
@@ -2688,11 +3485,12 @@ export const register: Register = on => {
   })
 
   on('agent.report', async ($, e, next) => {
-    const run = await read($, runAtom)
+    // The report is of the run whose workers hold the agent's id.
+    const run = runWith(await read($, runsAtom), e.agentId)
     const worker = run?.workers.find(item => item.id === e.agentId)
     const status = e.status === 'completed' ? 'done' : e.status === 'failed' ? 'failed' : 'stopped'
 
-    if (run === null || worker === undefined) {
+    if (run === undefined || worker === undefined) {
       const design = await read($, designAtom)
 
       if (design.some(agent => agent.id === e.agentId)) {
@@ -2709,7 +3507,7 @@ export const register: Register = on => {
     const isOrchestrator = worker.team === 'orchestrator'
     const mode = run.stages.find(stage => stage.name === worker.stage)?.mode
 
-    await mutate($, (current, at) => {
+    await mutate($, run.id, (current, at) => {
       const reported = logged(
         {
           ...current,
@@ -2752,17 +3550,17 @@ export const register: Register = on => {
     })
 
     // An agent that ends has usually left files behind it.
-    void refreshChanges($).catch(() => undefined)
+    void refreshChanges($, run.id).catch(() => undefined)
 
     if (isOrchestrator) {
       return { consumed: 'atelier takes this report as the ' + worker.stage + ' stage\'s: the stages after it are given it, and the run\'s last message carries it to the design lead' }
     }
 
-    const resolve = reportWaiters.get(e.agentId)
+    const waiter = reportWaiters.get(e.agentId)
 
-    if (resolve !== undefined) {
+    if (waiter !== undefined) {
       reportWaiters.delete(e.agentId)
-      resolve({ status: e.status, text: e.text })
+      waiter.resolve({ status: e.status, text: e.text })
     }
 
     return {
@@ -2804,38 +3602,92 @@ export const register: Register = on => {
 
   // The teams are kept apart by what they can say, not by what they can read:
   // every file is open to all. Each writes its own files alone, and none
-  // writes the run's records. A shell command is not judged here.
+  // writes the run's records. An agent of a run in a worktree, whatever its
+  // team, writes in that worktree alone, where its paths are judged. A shell
+  // command is not judged here.
   on('tool.call', { tool: /^(Edit|Write|NotebookEdit)$/ }, async ($, e, next) => {
     if (e.agentId === undefined) {
       return next(e)
     }
 
-    const held = await crewOf($, e.agentId)
+    // Judged in the folder of the caller's run.
+    const run = runWith(await read($, runsAtom), e.agentId)
+    const worker = run?.workers.find(item => item.id === e.agentId)
+    const input = e as unknown as Record<string, unknown>
+    const named = text(input.file_path) || text(input.notebook_path)
 
-    if (held === null) {
+    if (run === undefined || worker === undefined || named === '') {
       return next(e)
     }
 
-    const input = e as unknown as Record<string, unknown>
-    const named = text(input.file_path) || text(input.notebook_path)
-    const path = named === '' ? null : await projectPath($, named)
+    const path = await pathIn($, run.cwd === '' ? inSession('') : run.cwd, named)
 
     if (path === null) {
-      return next(e)
+      return run.cwd === ''
+        ? next(e)
+        : { deny: 'atelier: ' + named + ' is outside ' + run.cwd + ', the worktree this run works in. Write there alone: every path of your tasks is relative to that folder.' }
     }
 
     if (path === RUNS || path.startsWith(RUNS + '/')) {
       return { deny: 'atelier: the run\'s records are not yours to write.' }
     }
 
-    const owner = ownerOf(path, zonesOf(held.run))
+    // The team that writes it works for: the path guard holds it to its files.
+    const team = worker.team === 'orchestrator' ? undefined : config.teams.find(item => item.name === worker.team)
 
-    return owner !== null && owner !== held.team.name
+    if (team === undefined || !writes(team)) {
+      return next(e)
+    }
+
+    const owner = ownerOf(path, zonesOf(run))
+
+    return owner !== null && owner !== team.name
       ? { deny: 'atelier: ' + path + ' belongs to the ' + owner + ', and you write your own team\'s files alone. Say in your report what you think is wrong there.' }
       : next(e)
   }).catch(($, e, next) =>
     next.called || e.agentId === undefined ? next(e) : { deny: 'atelier: the path guard failed, so the call is refused.' },
   )
+
+  // A worktree outside the project's folder is no part of the session's
+  // workspace: each file call there asks, and a background agent has nobody
+  // to answer. atelier answers the file asks of an agent of a run under way
+  // inside that run's worktree: a read, and a write where the agent's team
+  // writes and its permission mode accepts edits without asking. Each ask is
+  // answered, the folder given to the session each time. The write guard
+  // above still judges the write; anything else is the session's rules' to
+  // answer, a shell command included.
+  on('classic.PermissionRequest', async ($, e, next) => {
+    const asked = FILE_ASKS[e.tool_name]
+    const run = asked === undefined ? undefined : runWith(await read($, runsAtom), e.agent_id)
+    const worker = run?.workers.find(item => item.id === e.agent_id)
+
+    if (asked === undefined || run === undefined || worker === undefined || run.phase !== 'running' || run.cwd === '') {
+      return next(e)
+    }
+
+    // The layer's worktree; the run's folder in it where the stack no longer has the layer.
+    const tree = (await read($, stackAtom)).find(item => item.name === run.layer)?.path ?? run.cwd
+    const input = (typeof e.tool_input === 'object' && e.tool_input !== null ? e.tool_input : {}) as Record<string, unknown>
+    const from = e.cwd === '' ? run.cwd : e.cwd
+    const named = text(input[asked.key]) || (asked.isOptional ? from : '')
+    const pattern = e.tool_name === 'Glob' ? text(input.pattern) : ''
+
+    // A pattern of Glob's may reach out of the folder it searches.
+    if (named === '' || pattern.startsWith('/') || pattern.split('/').includes('..')) {
+      return next(e)
+    }
+
+    const path = await pathIn($, tree, named.startsWith('/') ? named : from.replace(/\/+$/, '') + '/' + named)
+    const team = config.teams.find(item => item.name === worker.team)
+    // The team's mode ("": the session's), and the one in force for this call: both accept edits.
+    const modes = team === undefined ? [] : [team.permissionMode === '' ? (e.permission_mode ?? '') : team.permissionMode, e.permission_mode ?? team.permissionMode]
+
+    if (path === null || (asked.isWrite && (team === undefined || !writes(team) || !modes.every(mode => ACCEPTS_EDITS.includes(mode))))) {
+      return next(e)
+    }
+
+    return { decision: { behavior: 'allow' as const, updatedPermissions: [{ type: 'addDirectories' as const, directories: [tree], destination: 'session' as const }] } }
+  }).catch(($, e, next) => next(e))
 
   // Nor does any agent of a run message anyone.
   on('session.send', async ($, e, next) => {
@@ -2843,8 +3695,7 @@ export const register: Register = on => {
       return next(e)
     }
 
-    const run = await read($, runAtom)
-    const team = run?.workers.find(worker => worker.id === e.agentId)?.team
+    const team = runWith(await read($, runsAtom), e.agentId)?.workers.find(worker => worker.id === e.agentId)?.team
 
     // Every agent of a run but the orchestrators: the teams of every stage alike.
     return team !== undefined && team !== 'orchestrator'
@@ -2869,43 +3720,42 @@ export const register: Register = on => {
       return next(e)
     }
 
-    const run = await read($, runAtom)
+    const runs = await read($, runsAtom)
     const focus = await read($, focusAtom)
     const design = await read($, designAtom)
     const { Box, Text } = $.ui.resolve(e)
-    const steps = stepsOf(run, config.stages)
-    const now = stepOf(run, steps)
-    const isStopped = run?.phase === 'stopped'
-    const isOver = run?.phase === 'done'
-    const back = returnOf(run)
-    const tasks = run?.tasks ?? []
-    const green = tasks.filter(task => task.verdict === 'green').length
-    const failing = tasks.filter(task => columnOf(task) === 'failing').length
-    const blocked = tasks.filter(task => task.verdict === 'blocked').length
-    const running = run?.workers.filter(worker => worker.status === 'running' && worker.team !== 'orchestrator').length ?? 0
+    const going = underWay(runs)
+    // The runs under way, a row of steps each; with none, the last that ended, or the pipeline alone.
+    const shown: (Run | null)[] = going.length > 0 ? going.slice(0, BAND_ROWS) : [runs.at(-1) ?? null]
+    const isLabelled = going.length > 1
+    // The one run shown, when one is: the first row names its branch.
+    const single = isLabelled ? null : shown[0] ?? null
     const reading = design.filter(agent => agent.status === 'running').length
-    const waiting = run?.questions.filter(question => question.answer === null).length ?? 0
-    const filled = tasks.length === 0 ? 0 : Math.round((10 * green) / tasks.length)
 
-    return (
-      <Box flexDirection="column">
-        <Text wrap="truncate-end">
-          <Text color="claude" inverse bold>
-            {' ATELIER '}
-          </Text>
-          <Text color="claude" bold>
-            {' design lead'}
-          </Text>
-          <Text dimColor>{' · '}</Text>
-          {focus === null ? <Text dimColor>no subject yet</Text> : <Text bold>{subjectOf(focus)}</Text>}
-        </Text>
-        <Text wrap="truncate-end">
-          {steps.map((step, index) => (
+    /** One run's row: its steps, its return under way, its tasks and agents, its questions; led by its layer where several are under way. */
+    const row = (run: Run | null, index: number) => {
+      const steps = stepsOf(run, config.stages)
+      const now = stepOf(run, steps)
+      const isStopped = run?.phase === 'stopped'
+      const isOver = run?.phase === 'done'
+      const back = returnOf(run)
+      const tasks = run?.tasks ?? []
+      const green = tasks.filter(task => task.verdict === 'green').length
+      const failing = tasks.filter(task => columnOf(task) === 'failing').length
+      const blocked = tasks.filter(task => task.verdict === 'blocked').length
+      const running = run?.workers.filter(worker => worker.status === 'running' && worker.team !== 'orchestrator').length ?? 0
+      const waiting = run?.questions.filter(question => question.answer === null).length ?? 0
+      const filled = tasks.length === 0 ? 0 : Math.round((10 * green) / tasks.length)
+
+      return (
+        <Text key={run?.id ?? 'none'} wrap="truncate-end">
+          {isLabelled && run !== null && <Text bold>{(run.layer === '' ? run.id : run.layer) + '  '}</Text>}
+          {steps.map((step, at) => (
             <Text key={step}>
-              {index > 0 && <Text dimColor>{' ─ '}</Text>}
-              {index < now || isOver ? (
+              {at > 0 && <Text dimColor>{' ─ '}</Text>}
+              {at < now || isOver ? (
                 <Text color="success">{'✓ ' + step}</Text>
-              ) : index > now ? (
+              ) : at > now ? (
                 <Text dimColor>{'○ ' + step}</Text>
               ) : isStopped ? (
                 <Text color="error" bold>{'■ ' + step + ' (stopped)'}</Text>
@@ -2928,9 +3778,29 @@ export const register: Register = on => {
           )}
           {/* A run with no task has none to count, only its agents. */}
           {run !== null && tasks.length === 0 && running > 0 && <Text dimColor>{'   ' + plural(running, 'agent') + ' at work'}</Text>}
-          {reading > 0 && <Text dimColor>{' · ' + plural(reading, 'agent') + ' on the design'}</Text>}
+          {/* The design agents are the lead's, on the first row alone. */}
+          {index === 0 && reading > 0 && <Text dimColor>{' · ' + plural(reading, 'agent') + ' on the design'}</Text>}
           {waiting > 0 && <Text color="warning" bold>{' · ' + plural(waiting, 'question') + ' for you'}</Text>}
         </Text>
+      )
+    }
+
+    return (
+      <Box flexDirection="column">
+        <Text wrap="truncate-end">
+          <Text color="claude" inverse bold>
+            {' ATELIER '}
+          </Text>
+          <Text color="claude" bold>
+            {' design lead'}
+          </Text>
+          <Text dimColor>{' · '}</Text>
+          {focus === null ? <Text dimColor>no subject yet</Text> : <Text bold>{subjectOf(focus)}</Text>}
+          {/* The branch of the one run shown: its name says the layer's. Several each lead their row with their layer. */}
+          {single !== null && single.branch !== '' && <Text dimColor>{' · ⎇ ' + single.branch}</Text>}
+        </Text>
+        {shown.map(row)}
+        {going.length > BAND_ROWS && <Text dimColor>{'+' + (going.length - BAND_ROWS) + ' more'}</Text>}
       </Box>
     )
   })

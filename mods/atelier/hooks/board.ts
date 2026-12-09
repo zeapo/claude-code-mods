@@ -1,15 +1,16 @@
-import type { Focus, Pass, Return, Run, StageDef, Task, Worker } from '../types'
+import type { Focus, Layer, Pass, Return, Run, StageDef, Task, Worker } from '../types'
 import { DEFAULT_CONFIG } from './config'
 import type { BoardChange, Changes } from './diff'
 
 export type BoardData = {
-  run: Run | null
+  /** The session's runs, in the order they started: those under way, and the last ones that ended. */
+  runs: readonly Run[]
   /** The agents of the design stage. */
   design: readonly Worker[]
   focus: Focus | null
-  /** What the run changed in the working tree since it started; null where that is not known. */
-  changes: Changes | null
-  /** What agents were given and what they reported, by the name a log entry's detail carries. */
+  /** What each run changed in its folder since it started, by the run's id; a run left out: not known. */
+  changes: Readonly<Record<string, Changes>>
+  /** What agents were given and what they reported, by the run's id and the name a log entry's detail carries: <run>/<detail>. */
   messages: Readonly<Record<string, string>>
   isEnabled: boolean
   /** The time the board was written, on the clock the run's times are from. */
@@ -17,6 +18,8 @@ export type BoardData = {
   refreshSeconds: number
   /** The config's stages, shown while there is no run; the defaults when left out. */
   stages?: readonly StageDef[]
+  /** The session's stack of layers, the bottom first; none when left out. */
+  stack?: readonly Layer[]
 }
 
 /** The column a task's card sits in. */
@@ -56,6 +59,14 @@ export const columnOf = (task: Task): Column => {
 
 /** The steps the band and the board both show: the stages of the run, or of the config while there is none, then done. */
 export const stepsOf = (run: Run | null, stages: readonly StageDef[]): string[] => [...(run?.stages ?? stages).map(stage => stage.name), 'done']
+
+/** What a layer is stacked on, in words: the layer below and its branch, or the session's branch or commit. */
+export const belowOf = (layer: Layer): string =>
+  layer.on !== ''
+    ? 'layer ' + layer.on + ' (' + layer.base + ')'
+    : /^[0-9a-f]{40,64}$/.test(layer.base)
+      ? 'the commit ' + layer.base.slice(0, 7)
+      : layer.base
 
 /** A return under way, in words: "tests sent back to build, round 2 of 3". */
 export const returnLine = (back: Return): string => back.from + ' sent back to ' + back.to + ', round ' + back.round + ' of ' + back.rounds
@@ -132,6 +143,10 @@ const CSS = [
   '.empty{color:var(--dim);padding:26px 0}footer{color:var(--dim);font-size:12px;padding:0 28px 24px}',
   '.back{margin-top:8px;color:var(--amber);font-weight:600}',
   '.v-pass{color:var(--green)}.v-fail{color:var(--red)}.v-stop{color:var(--red);font-weight:600}',
+  'nav{display:flex;gap:8px;flex-wrap:wrap;margin-top:12px}nav a{text-decoration:none;color:var(--ink)}',
+  '.run{border:1px solid var(--line);border-radius:12px;margin:18px 0;padding:0 18px 18px}',
+  '.run>summary{cursor:pointer;padding:14px 0 6px;font-size:16px;font-weight:650;display:flex;gap:10px;align-items:center}',
+  '.chip.done{color:var(--green);border-color:var(--green)}.chip.stopped{color:var(--red);border-color:var(--red)}',
 ].join('\n')
 
 const stepsHtml = (run: Run | null, stages: readonly StageDef[]): string => {
@@ -192,9 +207,9 @@ const workersHtml = (workers: readonly Worker[], now: number): string =>
 
 const LETTER = { added: 'A', deleted: 'D', renamed: 'R', modified: 'M' } as const
 
-const fileHtml = (file: BoardChange): string =>
-  // The id is the file's own, so a page that loads itself again finds which ones were open.
-  '<details class="file" id="' + esc('f:' + file.path) + '"><summary>' +
+const fileHtml = (runId: string, file: BoardChange): string =>
+  // The id is the file's own in its run, so a page that loads itself again finds which ones were open.
+  '<details class="file" id="' + esc('f:' + runId + '/' + file.path) + '"><summary>' +
   '<span class="st ' + file.status + '" title="' + file.status + '">' + LETTER[file.status] + '</span>' +
   '<code>' + (file.from === '' ? '' : esc(file.from) + ' &rarr; ') + esc(file.path) + '</code>' +
   (file.owner === null ? '' : '<span class="chip">' + esc(file.owner) + '</span>') +
@@ -212,8 +227,8 @@ const fileHtml = (file: BoardChange): string =>
   (file.hidden === 0 ? '' : '<span class="m">&hellip; ' + file.hidden + ' more lines</span>') +
   '</pre></details>'
 
-const changesHtml = (changes: Changes | null, run: Run | null, now: number): string => {
-  if (changes === null || run === null) {
+const changesHtml = (changes: Changes | undefined, run: Run, now: number): string => {
+  if (changes === undefined) {
     return ''
   }
 
@@ -227,17 +242,33 @@ const changesHtml = (changes: Changes | null, run: Run | null, now: number): str
       : '<div class="sum">' + changes.files.length + ' file' + (changes.files.length === 1 ? '' : 's') + ' changed since the run started, ' +
         '<span class="plus">+' + added + '</span> <span class="minus">&minus;' + removed + '</span>, read ' + ago(now - changes.at) + ' ago' +
         (changes.isCut ? '; the diff is long and the board shows its start (' + esc(run.id) + '/changes.diff has it)' : '') + '.</div>' +
-        changes.files.map(fileHtml).join(''))
+        changes.files.map(file => fileHtml(run.id, file)).join(''))
   )
 }
+
+/** The session's stack, the bottom first: each layer's branch, what it is stacked on, its last commit, its runs and its folder. */
+const stackHtml = (stack: readonly Layer[], runs: readonly Run[]): string =>
+  stack.length === 0
+    ? ''
+    : '<h2>Stack</h2><table><tr><th>Layer</th><th>Branch</th><th>Stacked on</th><th>Last commit</th><th>Runs</th><th>Folder</th></tr>' +
+      stack
+        .map(
+          layer =>
+            '<tr><td>' + esc(layer.name) + (runs.some(run => run.phase === 'running' && run.layer === layer.name) ? ' <span class="chip working">run under way</span>' : '') + '</td>' +
+            '<td><code>' + esc(layer.branch) + '</code></td><td>' + esc(belowOf(layer)) + '</td>' +
+            '<td>' + (layer.commit === '' ? 'none yet' : '<code>' + esc(layer.commit.slice(0, 7)) + '</code>') + '</td>' +
+            '<td>' + esc(layer.runs.join(', ')) + '</td><td><code>' + esc(layer.path) + '</code></td></tr>',
+        )
+        .join('') +
+      '</table>'
 
 /** What became of a pass, in a word or two. */
 const passState = (pass: Pass): string =>
   pass.verdict === 'pass' ? 'passed' : pass.verdict === 'fail' ? 'failed' : pass.verdict === 'stop' ? 'stopped the run' : pass.state === 'over' ? 'cut short' : pass.state === 'asking' ? 'waiting for the lead' : 'at work'
 
 /** Each time a stage worked, in order: what it came to, where it sent the run, and its report's start. */
-const passesHtml = (run: Run | null): string =>
-  run === null || run.passes.length === 0
+const passesHtml = (run: Run): string =>
+  run.passes.length === 0
     ? ''
     : '<h2>Stages</h2><table><tr><th>Stage</th><th>Came from</th><th>Result</th><th>Then</th><th>Report</th></tr>' +
       run.passes
@@ -253,46 +284,49 @@ const passesHtml = (run: Run | null): string =>
         .join('') +
       '</table>'
 
-/** The whole page: its data is inline, and it loads itself again on a timer. */
-export const renderBoard = (data: BoardData): string => {
-  const { run, design, focus, now } = data
-  const subject = focus === null ? '' : (focus.ref === '' ? '' : focus.ref + ' ') + focus.title
-  const tasks = run?.tasks ?? []
-  const green = tasks.filter(task => task.verdict === 'green').length
-  const open = run?.questions.filter(question => question.answer === null) ?? []
-  const back = returnOf(run)
+/** A run's name on the board: its layer, or its id where it has none. */
+const runName = (run: Run): string => (run.layer === '' ? run.id : run.layer)
 
-  const header =
-    '<header><h1>atelier' + (subject === '' ? '' : '<small>' + esc(subject) + '</small>') + '</h1>' +
+/**
+ * One run, as a block that opens and closes: where it is, its tasks, its
+ * questions, what it changed, its agents, its stages and its activity.
+ */
+const runHtml = (data: BoardData, run: Run, isOpen: boolean): string => {
+  const { now } = data
+  const tasks = run.tasks
+  const green = tasks.filter(task => task.verdict === 'green').length
+  const open = run.questions.filter(question => question.answer === null)
+  const back = returnOf(run)
+  const state = run.phase === 'running' ? 'working' : run.phase
+
+  const head =
     '<div class="sub">' +
-    (run === null
-      ? data.isEnabled ? 'Design under way with the lead; no run yet.' : 'atelier is off in this session.'
-      : 'Run <b>' + esc(run.id) + '</b> &middot; spec <b>' + esc(run.specPath) + '</b> &middot; ' + (tasks.length === 0 ? 'no task: it builds nothing' : '<b>' + green + '/' + tasks.length + '</b> tasks green') +
-        (run.tests === null ? '' : ' &middot; last tests ' + (run.tests.exitCode === 0 ? 'passed' : run.tests.exitCode === null ? 'did not finish' : 'failed (exit ' + run.tests.exitCode + ')') + ', ' + ago(now - run.tests.at) + ' ago') +
-        (open.length === 0 ? '' : ' &middot; <b>' + open.length + ' question' + (open.length === 1 ? '' : 's') + ' waiting</b>')) +
+    'Run <b>' + esc(run.id) + '</b> &middot; spec <b>' + esc(run.specPath) + '</b>' +
+    (run.layer === '' ? '' : ' &middot; layer <b>' + esc(run.layer) + '</b> on the branch <b>' + esc(run.branch) + '</b>') +
+    ' &middot; ' + (tasks.length === 0 ? 'no task: it builds nothing' : '<b>' + green + '/' + tasks.length + '</b> tasks green') +
+    (run.tests === null ? '' : ' &middot; last tests ' + (run.tests.exitCode === 0 ? 'passed' : run.tests.exitCode === null ? 'did not finish' : 'failed (exit ' + run.tests.exitCode + ')') + ', ' + ago(now - run.tests.at) + ' ago') +
+    (open.length === 0 ? '' : ' &middot; <b>' + open.length + ' question' + (open.length === 1 ? '' : 's') + ' waiting</b>') +
     '</div>' +
-    '<div class="steps">' + stepsHtml(run, data.stages ?? DEFAULT_CONFIG.stages) + '</div>' +
+    '<div class="steps">' + stepsHtml(run, run.stages) + '</div>' +
     (back === undefined ? '' : '<div class="back">&#8634; ' + esc(returnLine(back)) + '</div>') +
-    barHtml(tasks) + '</header>'
+    barHtml(tasks)
 
   const board =
-    run === null
-      ? '<div class="empty">The board fills in when the lead starts a run.</div>'
-      : tasks.length === 0
-        ? '<div class="empty">This run has no task: it started from the spec alone.</div>'
-        : '<div class="board">' +
-          COLUMNS.map(column => {
-            const cards = tasks.filter(task => columnOf(task) === column.id)
+    tasks.length === 0
+      ? '<div class="empty">This run has no task: it started from the spec alone.</div>'
+      : '<div class="board">' +
+        COLUMNS.map(column => {
+          const cards = tasks.filter(task => columnOf(task) === column.id)
 
-            return (
-              '<div class="col"><h3><span>' + column.title + '</span><span>' + cards.length + '</span></h3>' +
-              cards.map(cardHtml).join('') + '</div>'
-            )
-          }).join('') +
-          '</div>'
+          return (
+            '<div class="col"><h3><span>' + column.title + '</span><span>' + cards.length + '</span></h3>' +
+            cards.map(cardHtml).join('') + '</div>'
+          )
+        }).join('') +
+        '</div>'
 
   const questions =
-    run === null || run.questions.length === 0
+    run.questions.length === 0
       ? ''
       : '<h2>Questions</h2>' +
         run.questions
@@ -304,7 +338,7 @@ export const renderBoard = (data: BoardData): string => {
           .join('')
 
   const log =
-    run === null || run.log.length === 0
+    run.log.length === 0
       ? ''
       : '<h2>Activity</h2><div class="log">' +
         [...run.log]
@@ -312,24 +346,66 @@ export const renderBoard = (data: BoardData): string => {
           .slice(0, 80)
           .map(entry => {
             const line = '<span>' + ago(now - entry.at) + ' ago</span>' + esc(entry.text)
-            const given = entry.detail === undefined ? '' : data.messages[entry.detail] ?? ''
+            const key = run.id + '/' + (entry.detail ?? '')
+            const given = entry.detail === undefined ? '' : data.messages[key] ?? ''
 
             // An entry that started or woke an agent opens on what the agent was given, a report on its text.
             return given === ''
               ? '<div>' + line + '</div>'
-              : '<details id="' + esc('m:' + entry.detail) + '"><summary>' + line + '</summary><pre>' + esc(given.slice(0, 40_000)) + (given.length > 40_000 ? '\n[cut]' : '') + '</pre></details>'
+              : '<details id="' + esc('m:' + key) + '"><summary>' + line + '</summary><pre>' + esc(given.slice(0, 40_000)) + (given.length > 40_000 ? '\n[cut]' : '') + '</pre></details>'
           })
           .join('') +
         '</div>'
 
-  // The page comes back as it was left: its scroll and the files that were
-  // open. It does not load itself again while text is selected in it.
+  return (
+    '<details class="run" id="' + esc('r:' + run.id) + '"' + (isOpen ? ' open' : '') + '>' +
+    '<summary>' + esc(runName(run)) + ' <span class="chip ' + state + '">' + (run.phase === 'running' ? 'under way' : run.phase) + '</span></summary>' +
+    head +
+    '<h2>Tasks</h2>' + board +
+    questions +
+    changesHtml(data.changes[run.id], run, now) +
+    (run.workers.length > 0 ? '<h2>Agents</h2>' + workersHtml(run.workers, now) : '') +
+    passesHtml(run) + log +
+    '</details>'
+  )
+}
+
+/**
+ * The whole page: its data is inline, and it loads itself again on a timer.
+ * The stack on top, then the runs, those under way first and open, then
+ * those that ended, the latest first; the last to end is open when none is
+ * under way.
+ */
+export const renderBoard = (data: BoardData): string => {
+  const { runs, design, focus } = data
+  const subject = focus === null ? '' : (focus.ref === '' ? '' : focus.ref + ' ') + focus.title
+  const going = runs.filter(run => run.phase === 'running')
+  const ended = runs.filter(run => run.phase !== 'running').reverse()
+  const order = [...going, ...ended]
+
+  const header =
+    '<header><h1>atelier' + (subject === '' ? '' : '<small>' + esc(subject) + '</small>') + '</h1>' +
+    '<div class="sub">' +
+    (runs.length === 0
+      ? data.isEnabled ? 'Design under way with the lead; no run yet.' : 'atelier is off in this session.'
+      : (going.length === 0 ? 'No run under way' : '<b>' + going.length + '</b> run' + (going.length === 1 ? '' : 's') + ' under way') +
+        (ended.length === 0 ? '' : ' &middot; ' + ended.length + ' that ended') +
+        (data.isEnabled ? '' : ' &middot; atelier is off in this session')) +
+    '</div>' +
+    (runs.length === 0
+      ? '<div class="steps">' + stepsHtml(null, data.stages ?? DEFAULT_CONFIG.stages) + '</div>'
+      : // Each run's block is a link away.
+        '<nav>' + order.map(run => '<a href="#' + esc('r:' + run.id) + '" class="chip ' + (run.phase === 'running' ? 'working' : run.phase) + '">' + esc(runName(run)) + '</a>').join('') + '</nav>') +
+    '</header>'
+
+  // The page comes back as it was left: its scroll and which blocks were
+  // open or closed. It does not load itself again while text is selected in it.
   const script =
-    '(function(){var s=sessionStorage,k="atelier-scroll",o="atelier-open";' +
-    'JSON.parse(s.getItem(o)||"[]").forEach(function(i){var d=document.getElementById(i);if(d)d.open=true});' +
+    '(function(){var s=sessionStorage,k="atelier-scroll",o="atelier-details";' +
+    'var m=JSON.parse(s.getItem(o)||"{}");for(var i in m){var d=document.getElementById(i);if(d)d.open=m[i]}' +
     'var y=s.getItem(k);if(y)window.scrollTo(0,Number(y));' +
     'setInterval(function(){if(String(window.getSelection())!=="")return;' +
-    's.setItem(o,JSON.stringify([].map.call(document.querySelectorAll("details[open]"),function(d){return d.id})));' +
+    'var n={};[].forEach.call(document.querySelectorAll("details[id]"),function(d){n[d.id]=d.open});s.setItem(o,JSON.stringify(n));' +
     's.setItem(k,String(window.scrollY));location.reload()},' + Math.round(data.refreshSeconds * 1000) + ')})()'
 
   return (
@@ -337,12 +413,10 @@ export const renderBoard = (data: BoardData): string => {
     '<meta name="viewport" content="width=device-width,initial-scale=1">' +
     '<title>atelier' + (subject === '' ? '' : ' - ' + esc(subject)) + '</title><style>\n' + CSS + '\n</style></head><body>' +
     header + '<main>' +
-    '<h2>Tasks</h2>' + board +
-    questions +
-    changesHtml(data.changes, run, now) +
-    (run !== null && run.workers.length > 0 ? '<h2>Agents</h2>' + workersHtml(run.workers, now) : '') +
-    (design.length > 0 ? '<h2>Design</h2>' + workersHtml(design, now) : '') +
-    passesHtml(run) + log +
+    stackHtml(data.stack ?? [], runs) +
+    (design.length > 0 ? '<h2>Design</h2>' + workersHtml(design, data.now) : '') +
+    (runs.length === 0 ? '<div class="empty">The board fills in when the lead starts a run.</div>' : '') +
+    order.map(run => runHtml(data, run, run.phase === 'running' || (going.length === 0 && run === ended[0]))).join('') +
     '</main><footer>Reloads every ' + data.refreshSeconds + ' s while the session writes it.</footer>' +
     '<script>' + script + '</script></body></html>\n'
   )

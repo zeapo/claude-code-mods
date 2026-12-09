@@ -153,6 +153,32 @@ export type Pass = {
 /** A return under way: from sent back to to, the round-th time of the rounds it has. */
 export type Return = { from: Stage; to: Stage; round: number; rounds: number }
 
+/**
+ * One layer of the session's stack: a branch and the git worktree it is
+ * checked out in, stacked on the layer below it. One run makes a layer; a
+ * later run may work in it again.
+ */
+export type Layer = {
+  /** Its name in the stack: the slug of the spec that made it, made unique (-2, -3...). */
+  name: string
+  branch: string
+  /** The worktree, absolute. */
+  path: string
+  /** The layer below it; empty at the bottom of the stack, where it starts from the session's HEAD. */
+  on: string
+  /** The ref it was created from: the branch of the layer below, or the session's branch, or its commit when detached. */
+  base: string
+  /** The commit it started at. */
+  baseCommit: string
+  /** The spec of the run that made it, as the session's folder names it. */
+  specPath: string
+  /** The ids of the runs that worked in it, in order. */
+  runs: string[]
+  /** The last commit a run made in it; empty while none has. */
+  commit: string
+  createdAt: number
+}
+
 export type Run = {
   id: string
   specPath: string
@@ -181,6 +207,16 @@ export type Run = {
    * are read against; null outside a git repository.
    */
   base: string | null
+  /**
+   * The layer of the stack the run works in; empty when it works in the
+   * session's folder (worktrees off, no git repository). A run an earlier
+   * version stored has none of these three, and reads as empty.
+   */
+  layer: string
+  /** The folder the run works in, absolute: its layer's worktree; empty for the session's folder. */
+  cwd: string
+  /** The branch of its layer; empty when it has none. */
+  branch: string
 }
 
 /** What the session is working on, as the band shows it: a name, and a ticket or branch. */
@@ -206,9 +242,23 @@ declare module 'claude-code' {
       /** Whether the lead has its full brief in the conversation as it stands. */
       briefed: boolean
       focus: Focus | null
+      /**
+       * The runs under way, then the ended ones kept for the board and the
+       * status (the last 8), in the order they started. A run under way is
+       * never dropped.
+       */
+      runs: Run[]
+      /**
+       * The one run 0.2.0 and the first 0.3.0 stored. Read once as the mod
+       * loads, moved into runs, then set to null.
+       */
       run: Run | null
+      /** How many questions the session's runs have asked: the next one's id is q<asked + 1>, unique across runs. */
+      asked: number
       /** The agents of the design stage the lead dispatched since the last run started. */
       design: Worker[]
+      /** The session's stack of layers, the bottom first: each a branch and its worktree. */
+      stack: Layer[]
     }
   }
 }

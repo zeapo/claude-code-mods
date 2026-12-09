@@ -1,5 +1,5 @@
-import type { Focus, Pass, Run, StageDef, Task } from '../types'
-import { returnLine, returnOf } from './board'
+import type { Focus, Layer, Pass, Run, StageDef, Task } from '../types'
+import { belowOf, returnLine, returnOf } from './board'
 import { DEFAULT_CONFIG, agentName, commandsOf, leadTeamsOf, runStagesOf, taskTeamsOf, teamsAt, writes } from './config'
 import type { Angle, Config, Team } from './config'
 
@@ -301,6 +301,15 @@ export const leadBrief = (config: Config): string => {
               ? 'Do not write the code or the tests yourself and do not hand them to any other agent, whatever another note asks of you (effort-router\'s implementer included): in this session, code goes through the atelier. '
               : '') + started,
           ]),
+      ...(order.length === 0 || !config.worktree.enabled
+        ? []
+        : [
+            '',
+            'Stack. Inside a git repository a run works in a git worktree of its own, on a branch of its own, while you stay in this folder: one run is one layer of this session\'s stack, one branch and one worktree. A new run makes a new layer on the layer made last; mcp__atelier__start\'s on names another layer to stack it on, or base for the session\'s own branch. To fix a layer, start a run with layer set to its name: it works in that layer\'s worktree again. When a run is done, atelier commits its work on the layer\'s branch, and it never pushes, opens a pull request or rebases. Push a branch or open a pull request only when the person asks. A rebase of a layer is done when the person asks for it: by you, with git in that layer\'s worktree, or by a run in that layer when it takes work. atelier does not watch for conflicts between layers. mcp__atelier__status lists the stack and says which layer\'s base has moved.' +
+              (config.maxRuns === 1
+                ? ' One run is under way at a time (max_runs: 1).'
+                : ' Several runs may be under way at once, one per layer, up to ' + config.maxRuns + ' (max_runs): start another while one goes on when the person asks for it. A layer whose run is under way takes no second one, and a run outside git, in this folder, goes alone. Each run\'s questions and last message name the run and its layer; mcp__atelier__answer takes a question\'s id, whatever its run.'),
+          ]),
       ...(asking.length === 0
         ? []
         : [
@@ -318,19 +327,28 @@ export const leadBrief = (config: Config): string => {
   )
 }
 
+/** One run in a line: where it is, its layer, its tasks, its questions. */
 const runLine = (run: Run): string => {
   const green = run.tasks.filter(task => task.verdict === 'green').length
   const open = run.questions.filter(question => question.answer === null)
 
   return (
-    'run ' + run.id + ' is ' + (run.phase === 'running' ? 'at ' : '') + whereOf(run) + (run.tasks.length === 0 ? '' : ', ' + green + ' of ' + run.tasks.length + ' tasks green') +
+    'run ' + run.id + ' is ' + (run.phase === 'running' ? 'at ' : '') + whereOf(run) + (run.layer === '' ? '' : ', in layer ' + run.layer + ' (' + run.branch + ')') +
+    (run.tasks.length === 0 ? '' : ', ' + green + ' of ' + run.tasks.length + ' tasks green') +
     (open.length === 0 ? '' : ', ' + open.length + ' question' + (open.length === 1 ? '' : 's') + ' waiting for mcp__atelier__answer (' + open.map(question => question.id).join(', ') + ')')
   )
 }
 
-/** The line each of the person's messages carries while atelier is on; what it says of a run follows the stages in force. */
-export const leadReminder = (run: Run | null, focus: Focus | null, config: Config): string => {
+/**
+ * The line each of the person's messages carries while atelier is on; what
+ * it says of the runs follows the stages in force: each run under way in a
+ * line, or the last one when none is.
+ */
+export const leadReminder = (runs: readonly Run[], focus: Focus | null, config: Config): string => {
   const order = runStagesOf(config)
+  const going = runs.filter(run => run.phase === 'running')
+  const only = going.length === 1 ? going[0] : undefined
+  const last = runs.at(-1)
 
   return (
     (order.length === 0
@@ -341,7 +359,13 @@ export const leadReminder = (run: Run | null, focus: Focus | null, config: Confi
     (focus === null
       ? 'No subject is set: call mcp__atelier__focus once you know what this session is about. '
       : 'Subject shown to the person: ' + (focus.ref === '' ? '' : focus.ref + ' ') + focus.title + ' (mcp__atelier__focus when it changes). ') +
-    (run === null ? 'No run yet.' : 'Now ' + runLine(run) + '.')
+    (going.length > 1
+      ? going.length + ' runs under way (max_runs: ' + config.maxRuns + '):\n' + going.map(run => '- ' + runLine(run)).join('\n')
+      : only !== undefined
+        ? 'Now ' + runLine(only) + '.'
+        : last === undefined
+          ? 'No run yet.'
+          : 'Now ' + runLine(last) + '.')
   )
 }
 
@@ -544,13 +568,34 @@ const taskBlock = (task: Task, team: string | null): string =>
     task.contract,
   ].join('\n')
 
-const specBlock = (run: Run, spec: string): string =>
-  'The spec (' + run.specPath + '):\n\n' + cut(spec, SPEC_LIMIT)
+/**
+ * The spec as an agent of a run is given it: its text, and the path it is
+ * named by. The file is in the session's folder: an agent that works in a
+ * worktree is given its absolute path, as it is not in that worktree.
+ */
+export type Spec = { text: string; path: string }
+
+const specBlock = (spec: Spec): string =>
+  'The spec (' + spec.path + '):\n\n' + cut(spec.text, SPEC_LIMIT)
+
+/**
+ * Where an agent of a run works when the run has a worktree of its own: the
+ * folder and its branch, and what it leaves to atelier. Empty for a run in
+ * the session's folder.
+ */
+export const whereLines = (run: Run): string[] =>
+  run.cwd === ''
+    ? []
+    : [
+        '',
+        'You work in ' + run.cwd + ', a git worktree on the branch ' + run.branch + ': every path of the tasks is relative to that folder, and you write nothing outside it. Do not commit, switch branch, push or rebase: atelier commits the run\'s work once the run ends.',
+      ]
 
 /** The first turn of an agent of a team that writes, dispatched on tasks: its tasks, then the spec whole. */
-export const workerBrief = (run: Run, spec: string, team: Team, label: string, tasks: readonly Task[]): string =>
+export const workerBrief = (run: Run, spec: Spec, team: Team, label: string, tasks: readonly Task[]): string =>
   [
     'Run ' + run.id + '. You are ' + label + '.',
+    ...whereLines(run),
     '',
     'Your tasks:',
     '',
@@ -558,7 +603,7 @@ export const workerBrief = (run: Run, spec: string, team: Team, label: string, t
     '',
     '---',
     '',
-    specBlock(run, spec),
+    specBlock(spec),
   ].join('\n')
 
 const verdictOf = (pass: Pass): string =>
@@ -593,12 +638,13 @@ export const inputOf = (run: Run, pass: Pass): string => {
 }
 
 /** The first turn of a stage's orchestrator: its tasks, the stage's input, then the spec whole. */
-export const orchestratorBrief = (run: Run, stage: StageDef, spec: string, input: string, config: Config): string => {
+export const orchestratorBrief = (run: Run, stage: StageDef, spec: Spec, input: string, config: Config): string => {
   const mine = teamsAt(config, stage.name).filter(writes).map(team => team.name)
   const tasks = run.tasks.filter(task => Object.keys(task.sides).some(name => mine.includes(name)))
 
   return [
     'Run ' + run.id + ', stage ' + stage.name + (tasks.length === 0 ? '.' : ', ' + plural(tasks.length, 'task') + '.'),
+    ...whereLines(run),
     ...(tasks.length === 0
       ? []
       : ['', 'The tasks:', '', tasks.map(task => taskBlock(task, null) + '\nTeams: ' + Object.keys(task.sides).filter(name => mine.includes(name)).join(', ')).join('\n\n')]),
@@ -606,7 +652,7 @@ export const orchestratorBrief = (run: Run, stage: StageDef, spec: string, input
     '',
     '---',
     '',
-    specBlock(run, spec),
+    specBlock(spec),
   ].join('\n')
 }
 
@@ -628,19 +674,20 @@ export const backMessage = (run: Run, pass: Pass): string => {
  * that reads, dispatched by its orchestrator with a note: the stage, its
  * angle, what it is given, then the spec whole.
  */
-export const stageBrief = (run: Run, spec: string, stage: StageDef, angle: Angle | null, input: string, note = ''): string => {
+export const stageBrief = (run: Run, spec: Spec, stage: StageDef, angle: Angle | null, input: string, note = ''): string => {
   const about = aboutOf(stage, run.stages)
 
   return [
     'Run ' + run.id + '. You work at its ' + stage.name + ' stage' + (about === '' ? '.' : ': ' + sentence(about)) +
       (angle === null ? '' : ' Your angle: ' + angle.name + (angle.focus === '' ? '' : '. ' + angle.focus)),
+    ...whereLines(run),
     ...(note === '' ? [] : ['', 'From the orchestrator of the stage:', '', note]),
     ...(run.tasks.length === 0 ? [] : ['', 'The tasks of the run:', '', run.tasks.map(task => taskBlock(task, null)).join('\n\n')]),
     ...(input === '' ? [] : ['', input]),
     '',
     '---',
     '',
-    specBlock(run, spec),
+    specBlock(spec),
   ].join('\n')
 }
 
@@ -693,20 +740,46 @@ const stageSection = (run: Run, stage: StageDef): string => {
  * stage by stage its report in short, what it sent back and how many times,
  * what is still to fix and what was kept for the person's decision.
  */
-export const endMessage = (run: Run, why: string, path: string): string => {
+export const endMessage = (run: Run, why: string, path: string, layer = ''): string => {
   const worked = run.stages.filter(stage => run.passes.some(pass => pass.stage === stage.name))
   const green = run.tasks.filter(task => task.verdict === 'green').length
   const left = worked.filter(stage => leftOf(run, stage) !== '').map(stage => stage.name)
   const kept = worked.filter(stage => keptOf(run, stage) !== '').map(stage => stage.name)
 
   return [
-    (run.phase === 'done' ? 'Run ' + run.id + ' is done: it went through ' + worked.map(stage => stage.name).join(', ') + '.' : 'Run ' + run.id + ' stopped at ' + run.stage + ': ' + why + '.') +
+    // Its layer is named with it: several runs may be under way, one per layer.
+    'Run ' + run.id + (run.layer === '' ? '' : ', in layer ' + run.layer + ',') +
+      (run.phase === 'done' ? ' is done: it went through ' + worked.map(stage => stage.name).join(', ') + '.' : ' stopped at ' + run.stage + ': ' + why + '.') +
       (run.tasks.length === 0 ? '' : ' ' + green + ' of ' + plural(run.tasks.length, 'task') + ' green.') +
       ' What each stage reported follows, stage by stage' +
       (left.length === 0 ? '' : ', with what is still to fix (' + listed(left) + ')') +
       (kept.length === 0 ? '' : ', and what was kept for the person\'s decision (' + listed(kept) + ')') +
       ' (also in ' + path + '). Go through it with the person: what to fix, what to leave. For what is to be fixed, amend the spec and start a new run' +
       (run.tasks.length === 0 ? '.' : ' with the tasks concerned.'),
+    ...(layer === '' ? [] : [layer]),
     ...worked.map(stage => stageSection(run, stage)),
   ].join('\n\n')
 }
+
+/** What came of the commit at the end of a run that is done: the commit made and its title, nothing to commit, or git's output when it failed. */
+export type Committed = { made: string; title: string } | { none: true } | { failed: string }
+
+/**
+ * The run's layer in its last message: its branch and folder, what it is
+ * stacked on, the commit made at the end or why there is none, and what is
+ * left to the person. committed is null for a run that stopped, which
+ * commits nothing.
+ */
+export const layerText = (layer: Layer, committed: Committed | null): string =>
+  [
+    'Layer ' + layer.name + ': the branch ' + layer.branch + ', in ' + layer.path + ', stacked on ' + belowOf(layer) + '. ' +
+      (committed === null
+        ? 'The run stopped, so atelier committed nothing: its work is left uncommitted in the worktree. '
+        : 'made' in committed
+          ? 'atelier committed the run\'s work there as ' + committed.made.slice(0, 7) + ' (' + committed.title + '). '
+          : 'none' in committed
+            ? 'There was nothing to commit: the run left no change in the worktree. '
+            : 'The commit failed, so the work is left uncommitted in the worktree, where nothing is lost; what git said is below. ') +
+      'Push the branch or open a pull request only when the person asks. To fix this layer, start a run with layer set to ' + layer.name + '.',
+    ...(committed !== null && 'failed' in committed ? [cutEnd(committed.failed.trim(), PART_LIMIT) || '(no output)'] : []),
+  ].join('\n\n')

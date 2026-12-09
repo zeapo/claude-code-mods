@@ -518,3 +518,94 @@ test('portable writes every key a stage has apart from its default, and reads ba
   assert.doesNotMatch(portable(read('max_rounds: 5\n').config), /\nstages:/)
   assert.equal(portable(DEFAULT_CONFIG), null)
 })
+
+test('max_runs: 3 by default, 1 to 8, a global laid over a project, in the template, and kept by portable', () => {
+  assert.equal(DEFAULT_CONFIG.maxRuns, 3)
+  assert.equal(read('max_runs: 1\n').config.maxRuns, 1)
+  assert.equal(read('max_runs: 8\n').config.maxRuns, 8)
+
+  for (const wrong of ['0', '9', '2.5', 'many']) {
+    const { config, problems } = read('max_runs: ' + wrong + '\n')
+
+    assert.equal(config.maxRuns, 3, wrong)
+    assert.deepEqual(problems, ['the file.max_runs must be a whole number from 1 to 8'], wrong)
+  }
+
+  // A global file that leaves it out keeps the project's; one that sets it wins.
+  const project = read('max_runs: 2\n').config
+
+  assert.equal(read('max_rounds: 1\n', project).config.maxRuns, 2)
+  assert.equal(read('max_runs: 6\n', project).config.maxRuns, 6)
+  assert.match(TEMPLATE, /\n# How many runs may be under way at once in this session, 1 to 8: each works\n# in a layer of its own\. A run in the session's folder, outside git, goes alone\.\nmax_runs: 3\n/)
+  assert.match(portable(read('max_runs: 5\n').config), /\n\nmax_runs: 5\n$/)
+  assert.equal(read(portable(read('max_runs: 5\n').config)).config.maxRuns, 5)
+})
+
+test('worktree: the defaults, every key, what is wrong, a global laid over a project, and the YAML read back', () => {
+  assert.deepEqual(DEFAULT_CONFIG.worktree, { enabled: true, dir: '.atelier/worktrees', branch: 'atelier/{name}', create: '', setup: '', teardown: '', timeoutSeconds: 600 })
+  assert.deepEqual(read('max_rounds: 3\n').config.worktree, DEFAULT_CONFIG.worktree)
+
+  const create = 'wt switch --create "$ATELIER_BRANCH" --base "$ATELIER_BASE" --no-cd --yes'
+  const every = read(dump({ worktree: { enabled: false, dir: '../trees', branch: 'wip/{name}', create, setup: 'npm ci', teardown: 'make clean', timeout_seconds: 90 } }))
+
+  assert.deepEqual(every.problems, [])
+  assert.deepEqual(every.config.worktree, { enabled: false, dir: '../trees', branch: 'wip/{name}', create, setup: 'npm ci', teardown: 'make clean', timeoutSeconds: 90 })
+
+  // A value of the wrong kind is a problem, and keeps the usual one.
+  const wrong = read('worktree: { enabled: yes, dir: "", branch: shared, setup: 3, timeout_seconds: 900, prune: true }\n')
+
+  // An empty folder, or one branch for every layer, is refused too: the usual one stays.
+  assert.deepEqual(wrong.config.worktree, DEFAULT_CONFIG.worktree)
+  assert.ok(wrong.problems.some(problem => problem.startsWith('worktree.enabled')), wrong.problems.join('; '))
+  assert.ok(wrong.problems.some(problem => problem.startsWith('worktree.setup')), wrong.problems.join('; '))
+  assert.ok(wrong.problems.some(problem => problem.startsWith('worktree.timeout_seconds')), wrong.problems.join('; '))
+  assert.ok(wrong.problems.some(problem => problem.includes('prune')), wrong.problems.join('; '))
+  assert.ok(wrong.problems.includes('worktree.dir must name a folder'))
+  assert.ok(wrong.problems.includes('worktree.branch must hold {name}, the layer\'s name: each layer has a branch of its own'))
+  assert.deepEqual(read('worktree: [a]\n').config.worktree, DEFAULT_CONFIG.worktree)
+  assert.notDeepEqual(read('worktree: [a]\n').problems, [])
+
+  // A global config sets what it names, and the rest is the project's.
+  const project = read('worktree: { setup: make deps, timeout_seconds: 120 }\n').config
+  const laid = read('worktree: { create: ' + JSON.stringify(create) + ' }\n', project)
+
+  assert.deepEqual(laid.problems, [])
+  assert.deepEqual(laid.config.worktree, { ...DEFAULT_CONFIG.worktree, create, setup: 'make deps', timeoutSeconds: 120 })
+})
+
+test('worktree: the template documents each key and the Worktrunk example, and portable keeps what differs', () => {
+  for (const key of ['enabled: true', 'dir: .atelier/worktrees', 'branch: "atelier/{name}"', 'create: ""', 'setup: ""', 'teardown: ""', 'timeout_seconds: 600']) {
+    assert.match(TEMPLATE, new RegExp('\\n {2}' + key.replace(/[.*+?^${}()|[\]\\]/g, '\\$&') + '[ \\n]'), key)
+  }
+
+  for (const name of ['ATELIER_LAYER', 'ATELIER_BRANCH', 'ATELIER_BASE', 'ATELIER_WORKTREE', 'ATELIER_RUN', 'ATELIER_ROOT']) {
+    assert.ok(TEMPLATE.includes(name), name)
+  }
+
+  assert.ok(TEMPLATE.includes('# create: wt switch --create "$ATELIER_BRANCH" --base "$ATELIER_BASE" --no-cd --yes'))
+  assert.ok(GLOBAL_TEMPLATE.includes('#   create: wt switch --create "$ATELIER_BRANCH" --base "$ATELIER_BASE" --no-cd --yes'))
+
+  const cases = [
+    'worktree: { enabled: false }\n',
+    'worktree: { create: "wt switch --create \\"$ATELIER_BRANCH\\" --base \\"$ATELIER_BASE\\" --no-cd --yes", setup: "npm ci && cp ../.env .", teardown: "rm -rf node_modules # gone" }\n',
+    'worktree: { dir: "../trees: of the project", branch: "wip/{name}", timeout_seconds: 30 }\n',
+  ]
+
+  for (const text of cases) {
+    const first = read(text)
+
+    assert.deepEqual(first.problems, [], text)
+
+    const kept = portable(first.config)
+
+    assert.match(kept, /\nworktree:\n/)
+
+    const again = read(kept)
+
+    assert.deepEqual(again.problems, [], kept)
+    assert.deepEqual(again.config, first.config, kept)
+  }
+
+  // Only the keys that differ are written.
+  assert.match(portable(read('worktree: { enabled: false, dir: .atelier/worktrees }\n').config), /\nworktree:\n {2}enabled: false\n(?! {2}dir)/)
+})
