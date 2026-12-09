@@ -1,4 +1,5 @@
-import { expect, mock, test } from 'claude-code/testing'
+import { expect, mock, test as kitTest } from 'claude-code/testing'
+import type { Engine, Plugin, TestBody } from 'claude-code/testing'
 
 import type { On } from 'claude-code'
 
@@ -69,12 +70,185 @@ const DIFF = [
   '-gone',
 ].join('\n')
 
-type Spawn = { agentId: string; type: string; description: string; prompt: string }
+type Spawn = { agentId: string; type: string; description: string; prompt: string; cwd: string }
 
-// A hook hears a path resolved from the folder the test runs in: the name it
-// has in the project is the longest known one it ends with.
-const endOf = (path: string, known: Iterable<string>): string | undefined =>
-  [...known].filter(name => path === name || path.endsWith('/' + name)).sort((a, b) => b.length - a.length)[0]
+/**
+ * A git repository as the stack needs it: the session's branch, the branches
+ * and their commits, the worktrees, and what each folder has uncommitted
+ * (the session's folder under ''), as git status --porcelain prints it.
+ */
+type Repo = {
+  head: string
+  branches: Map<string, string>
+  worktrees: { path: string; branch: string }[]
+  dirty: Map<string, string>
+  behind: Map<string, number>
+  commitExit: number
+  // What git add staged in each folder, from the folder: the next commit there takes it.
+  staged: Map<string, string[]>
+  commits: { folder: string; message: string[]; files: string[] }[]
+  /** The session's folder within the repository, as git rev-parse --show-prefix prints it. */
+  prefix: string
+  /** How git spells a folder it lists, where links lead elsewhere: [from, to]. */
+  spelled: [string, string]
+}
+
+/** The commit a count names: 0000001ccc... for the first one made. */
+const sha = (count: number): string => count.toString(16).padStart(7, '0').padEnd(40, 'c')
+
+/**
+ * What the repository answers to one git command, run in folder ('' the
+ * session's); held: the files there are, by their whole path.
+ */
+const gitOf = (repo: Repo, args: readonly string[], folder: string, held: readonly string[] = []): { exitCode: number; text: string } => {
+  const said = (exitCode: number, text = '') => ({ exitCode, text })
+  const branchIn = (at: string): string => (at === '' || at === '/proj' ? repo.head : repo.worktrees.find(tree => tree.path === at)?.branch ?? '')
+  const [verb = '', ...rest] = args
+
+  if (verb === 'rev-parse' && rest[0] === '--is-inside-work-tree') {
+    return said(0, 'true\n')
+  }
+
+  if (verb === 'rev-parse' && rest[0] === '--show-prefix') {
+    return said(0, repo.prefix + '\n')
+  }
+
+  if (verb === 'symbolic-ref') {
+    return repo.head === '' ? said(1) : said(0, repo.head + '\n')
+  }
+
+  if (verb === 'rev-parse' && rest[0] === '--verify') {
+    const ref = String(rest.at(-1)).replace('^{commit}', '')
+    const found =
+      ref === 'HEAD'
+        ? repo.branches.get(branchIn(folder)) ?? (repo.head === '' ? sha(0) : undefined)
+        : ref.startsWith('refs/heads/')
+          ? repo.branches.get(ref.slice('refs/heads/'.length))
+          : repo.branches.get(ref) ?? (/^[0-9a-f]{40}$/.test(ref) ? ref : undefined)
+
+    return found === undefined ? said(1) : said(0, found + '\n')
+  }
+
+  if (verb === 'worktree' && rest[0] === 'add') {
+    const [, , branch = '', path = '', base = ''] = rest
+
+    if (repo.branches.has(branch)) {
+      return said(128, "fatal: a branch named '" + branch + "' already exists")
+    }
+
+    repo.branches.set(branch, repo.branches.get(base) ?? base)
+    repo.worktrees.push({ path: path.replace(...repo.spelled), branch })
+
+    return said(0, "Preparing worktree (new branch '" + branch + "')")
+  }
+
+  if (verb === 'worktree' && rest[0] === 'list') {
+    return said(
+      0,
+      [{ path: '/proj', branch: repo.head }, ...repo.worktrees]
+        .map(tree => 'worktree ' + tree.path + '\nHEAD ' + (repo.branches.get(tree.branch) ?? sha(0)) + '\n' + (tree.branch === '' ? 'detached' : 'branch refs/heads/' + tree.branch) + '\n')
+        .join('\n'),
+    )
+  }
+
+  if (verb === 'worktree' && rest[0] === 'remove') {
+    const path = String(rest.at(-1))
+
+    if (!repo.worktrees.some(tree => tree.path === path)) {
+      return said(128, "fatal: '" + path + "' is not a working tree")
+    }
+
+    repo.worktrees = repo.worktrees.filter(tree => tree.path !== path)
+
+    return said(0)
+  }
+
+  if (verb === 'status') {
+    return said(0, repo.dirty.get(folder) ?? '')
+  }
+
+  if (verb === 'diff' && rest.includes('--cached')) {
+    return said((repo.dirty.get(folder) ?? '') === '' ? 0 : 1)
+  }
+
+  // add -A stages every file under the folder, but those a pathspec after -- excludes (":(exclude)<path>", from the folder).
+  if (verb === 'add') {
+    const at = folder === '' ? '/proj' : folder
+    const specs = rest.includes('--') ? rest.slice(rest.indexOf('--') + 1) : []
+    const cut = specs.filter(spec => spec.startsWith(':(exclude)')).map(spec => spec.slice(':(exclude)'.length))
+
+    repo.staged.set(
+      folder,
+      held
+        .filter(path => path.startsWith(at + '/'))
+        .map(path => path.slice(at.length + 1))
+        .filter(path => !cut.some(out => path === out || path.startsWith(out + '/'))),
+    )
+
+    return said(0)
+  }
+
+  if (verb === 'commit') {
+    if (repo.commitExit !== 0) {
+      return said(repo.commitExit, 'Author identity unknown\n\n*** Please tell me who you are.')
+    }
+
+    repo.commits.push({ folder, message: rest.filter((_, index) => rest[index - 1] === '-m'), files: [...(repo.staged.get(folder) ?? [])].sort() })
+    repo.staged.delete(folder)
+    repo.branches.set(branchIn(folder), sha(repo.commits.length))
+    repo.dirty.delete(folder)
+
+    return said(0, '[' + branchIn(folder) + ' ' + sha(repo.commits.length).slice(0, 7) + '] ' + rest[1])
+  }
+
+  if (verb === 'rev-list') {
+    return said(0, (repo.behind.get(String(rest.at(-1))) ?? 0) + '\n')
+  }
+
+  return said(0)
+}
+
+// The plugin's folder, where the tests run: the kit hands the engine beneath
+// a hook's relative path resolved against it, whatever loop raised the hook.
+const HERE = ((import.meta as { dir?: string; dirname?: string }).dirname ?? (import.meta as { dir?: string }).dir ?? '').replace(/\/tests\/?$/, '')
+
+/**
+ * A plugin above the mod that tells the world beneath, through its store,
+ * whose events the mod's hooks are handling: an agent's report, its tool
+ * calls, its messages and its permission asks. The engine raises those in the
+ * agent's loop, where a relative path, a process with no folder and
+ * $.session.cwd() are the agent's folder, its worktree, and not the session's:
+ * the world does the same, so a record the mod writes there shows. What the
+ * mod's timers do while such an event is in flight counts as the agent's too:
+ * stricter than the engine, which gives a timer the session's folder.
+ */
+const LOOPS: Plugin = {
+  name: 'loops',
+  tier: 'prepend',
+  register(on) {
+    const within = async <T,>(set: (key: string, value: string) => Promise<unknown>, agentId: string | undefined, go: () => Promise<T>): Promise<T> => {
+      if (agentId === undefined || agentId === '') {
+        return go()
+      }
+
+      await set('in', agentId)
+
+      try {
+        return await go()
+      } finally {
+        await set('out', agentId)
+      }
+    }
+
+    on('agent.report', ($, e, next) => within((key, value) => $.store.set(key, value), e.agentId, () => next(e)))
+    on('tool.call', ($, e, next) => within((key, value) => $.store.set(key, value), e.agentId, () => next(e)))
+    on('session.send', ($, e, next) => within((key, value) => $.store.set(key, value), e.agentId, () => next(e)))
+    on('classic.PermissionRequest', ($, e, next) => within((key, value) => $.store.set(key, value), e.agent_id, () => next(e)))
+  },
+}
+
+/** Every test loads LOOPS beside the mod. */
+const test = (name: string, body: TestBody): void => kitTest(name, { plugins: [LOOPS] }, body)
 
 /** The engine beneath the mod: a file system in memory, agents that start, a shell that passes. */
 const world = (on: On, files: Record<string, string> = {}) => {
@@ -92,16 +266,40 @@ const world = (on: On, files: Record<string, string> = {}) => {
     diff: '',
     waits: [] as string[],
     stored: new Map<string, unknown>(),
+    // The folder each command ran in, beside commands: '' for the session's.
+    cwds: [] as string[],
+    // The folders the snapshots of the board's Changes were taken in.
+    snapshots: [] as string[],
+    // Every git command, "folder: args" when it ran in another folder than the session's.
+    gits: [] as string[],
+    // The person's worktree hooks, with their folder and variables, and the exit code each gives.
+    hooks: [] as { command: string; cwd: string; env: Record<string, string> }[],
+    hookExits: new Map<string, number>(),
+    repo: null as Repo | null,
+    // The agents whose events the mod is handling, the latest last (see LOOPS).
+    loops: [] as string[],
   }
 
-  const inProject = (path: string): string =>
-    path.includes('.atelier/') ? path.slice(path.indexOf('.atelier/')) : endOf(path, state.files.keys()) ?? path
-  const folders = (): Set<string> =>
-    new Set([...state.files.keys()].flatMap(name => name.split('/').slice(0, -1).map((_, index, parts) => parts.slice(0, index + 1).join('/'))))
+  // The folder of the loop the mod's hook runs in: the agent's own when it was started in one, else the session's.
+  const loopFolder = (): string => {
+    const agentId = state.loops.at(-1)
+    const cwd = agentId === undefined ? '' : state.spawned.find(agent => agent.agentId === agentId)?.cwd ?? ''
+
+    return cwd === '' ? '/proj' : cwd
+  }
+  // A path by its name in the project, the session's folder being /proj: a relative one is the loop's folder's, and
+  // one outside the project keeps its whole path, a worktree's under ../trees as much as the person's configs. A file
+  // of the mod's own, which a test puts under the plugin's folder by its whole path, is read there.
+  const inProject = (path: string): string => {
+    const isRelative = HERE !== '' && (path === HERE || path.startsWith(HERE + '/')) && !state.files.has(path)
+    const full = isRelative ? loopFolder() + path.slice(HERE.length) : path
+
+    return full === '/proj' ? '' : full.startsWith('/proj/') ? full.slice('/proj/'.length) : full
+  }
 
   on('fs.list', (_, e) => {
-    const folder = endOf(e.path.replace(/\/+$/, ''), folders())
-    const prefix = folder === undefined ? '' : folder + '/'
+    const folder = inProject(e.path.replace(/\/+$/, ''))
+    const prefix = folder === '' ? '' : folder + '/'
     const names = new Map<string, 'file' | 'dir'>()
 
     for (const name of state.files.keys()) {
@@ -123,11 +321,24 @@ const world = (on: On, files: Record<string, string> = {}) => {
   })
   on('tool.register', (_, e) => ({ value: { tool: 'mcp__atelier__' + e.name } }))
   on('session.start', (_, e) => ({ cwd: e.cwd }))
-  on('session.cwd', () => ({ value: '/proj' }))
+  on('session.cwd', () => ({ value: loopFolder() }))
   // The person's home, where their own configs are, and the mod's store, which sessions share.
   on('env.get', (_, e) => ({ value: e.name === 'HOME' ? '/home/u' : undefined }))
   on('store.get', (_, e) => ({ value: state.stored.get(e.key) }))
-  on('store.set', (_, e) => {
+  on('store.set', (_, e, next) => {
+    // LOOPS saying whose events the mod handles: none of the store's.
+    if (next.origin.plugin === LOOPS.name) {
+      const at = state.loops.lastIndexOf(String(e.value))
+
+      if (e.key === 'in') {
+        state.loops.push(String(e.value))
+      } else if (at >= 0) {
+        state.loops.splice(at, 1)
+      }
+
+      return { value: undefined }
+    }
+
     state.stored.set(e.key, e.value)
 
     return { value: undefined }
@@ -178,6 +389,7 @@ const world = (on: On, files: Record<string, string> = {}) => {
       type: call.subagent_type ?? call.subagentType ?? '',
       description: call.description,
       prompt: call.prompt,
+      cwd: (e as unknown as { cwd?: string }).cwd ?? '',
     })
 
     return { model: 'opus', agentId }
@@ -202,6 +414,9 @@ const world = (on: On, files: Record<string, string> = {}) => {
   })
   on('process.run', (_, e) => {
     const done = (exitCode: number, stdout: string) => ({ value: { exitCode, stdout, stderr: '', isStdoutTruncated: false, isStderrTruncated: false } })
+    // With no folder named, the loop's: the session's ('') but in an agent's hook.
+    const at = e.init?.cwd ?? loopFolder()
+    const cwd = at === '/proj' ? '' : at
 
     // What a tool waits beside while its agents work: over at once here, where no time passes.
     if (e.argv[0] === 'sleep') {
@@ -211,12 +426,24 @@ const world = (on: On, files: Record<string, string> = {}) => {
     }
 
     // What names the repository, whichever worktree this is.
-    if (e.argv[0] === 'git' && e.argv[1] === 'rev-parse') {
+    if (e.argv[0] === 'git' && e.argv.includes('--git-common-dir')) {
       return done(0, '/proj/.git\n')
+    }
+
+    // Any other git: a repository answers when the test sets one up, and none otherwise.
+    if (e.argv[0] === 'git') {
+      state.gits.push((cwd === '' ? '' : cwd + ': ') + e.argv.slice(1).join(' '))
+
+      const held = [...state.files.keys()].map(name => (name.startsWith('/') ? name : '/proj/' + name))
+      const answer = state.repo === null ? { exitCode: 128, text: 'fatal: not a git repository' } : gitOf(state.repo, e.argv.slice(1), cwd, held)
+
+      return done(answer.exitCode, answer.text)
     }
 
     // The snapshot of the working tree: no repository unless the test names a tree.
     if (String(e.argv[2]).includes('git write-tree')) {
+      state.snapshots.push(cwd)
+
       if (state.tree !== '' && e.argv[5] !== '') {
         state.files.set(inProject(String(e.argv[6])), state.diff)
       }
@@ -224,7 +451,25 @@ const world = (on: On, files: Record<string, string> = {}) => {
       return done(state.tree === '' ? 3 : 0, state.tree)
     }
 
+    // A worktree hook of the person's: it is given the ATELIER_* variables. Worktrunk makes its worktrees under /wt.
+    const env = e.init?.env ?? {}
+
+    if (e.argv[0] === 'sh' && env.ATELIER_LAYER !== undefined) {
+      const command = String(e.argv[2])
+      const exitCode = state.hookExits.get(command) ?? 0
+
+      state.hooks.push({ command, cwd: at, env })
+
+      if (exitCode === 0 && command.startsWith('wt switch') && state.repo !== null) {
+        state.repo.branches.set(env.ATELIER_BRANCH ?? '', state.repo.branches.get(env.ATELIER_BASE ?? '') ?? env.ATELIER_BASE ?? '')
+        state.repo.worktrees.push({ path: '/wt/' + env.ATELIER_LAYER, branch: env.ATELIER_BRANCH ?? '' })
+      }
+
+      return done(exitCode, exitCode === 0 ? 'hook output' : 'hook failed here')
+    }
+
     state.commands.push(e.argv.join(' '))
+    state.cwds.push(cwd)
 
     return done(state.exitCode, 'suite output')
   })
@@ -254,6 +499,16 @@ const world = (on: On, files: Record<string, string> = {}) => {
     setDiff: (tree: string, diff: string) => {
       state.tree = tree
       state.diff = diff
+    },
+    /** The project is a git repository, on main unless told otherwise (an empty head: detached), for the stack to work in. */
+    setRepo: (head = 'main'): Repo => {
+      state.repo = { head, branches: new Map(head === '' ? [] : [[head, sha(0)]]), worktrees: [], dirty: new Map(), behind: new Map(), commitExit: 0, staged: new Map(), commits: [], prefix: '', spelled: ['', ''] }
+
+      return state.repo
+    },
+    /** What a hook of the person's exits with. */
+    setHookExit: (command: string, exitCode: number) => {
+      state.hookExits.set(command, exitCode)
     },
   }
 }
@@ -298,14 +553,15 @@ const TASKS = [
   { id: 'T2', title: 'Backoff', contract: 'backoff(n)', paths: { implementers: ['src/backoff.ts'], testers: ['tests/backoff.test.ts'] } },
 ]
 
-/** A start call of the lead's on the spec, with tasks or without. */
-const starting = (tasks?: unknown[]) => ({ tool: 'mcp__atelier__start', spec_path: '.atelier/specs/retry.md', ...(tasks === undefined ? {} : { tasks }) }) as never
+/** A start call of the lead's on the spec, with tasks or without, and where in the stack when said. */
+const starting = (tasks?: unknown[], where: { on?: string; layer?: string } = {}) =>
+  ({ tool: 'mcp__atelier__start', spec_path: '.atelier/specs/retry.md', ...(tasks === undefined ? {} : { tasks }), ...where }) as never
 
 const SESSION = { cwd: '/proj', surface: 'terminal', isInteractive: true } as const
 
 /** The run as the mod last wrote it beside the board. */
 const runOf = (engine: { files: Map<string, string> }): Run =>
-  JSON.parse([...engine.files].findLast(([name]) => name.endsWith('/state.json'))?.[1] ?? 'null') as Run
+  JSON.parse([...engine.files].findLast(([name]) => name.startsWith('.atelier/runs/') && name.endsWith('/state.json'))?.[1] ?? 'null') as Run
 
 /**
  * What an earlier version left in the session's state: the run, read as it
@@ -652,9 +908,12 @@ test('a card moves with its teams and the verdict of the tests', () => {
     ],
     tests: null,
     base: 'a'.repeat(40),
+    layer: '',
+    cwd: '',
+    branch: '',
   }
-  const board = { run, design: [], focus: { ref: '#12', title: 'Retries' }, isEnabled: true, now: 5000, refreshSeconds: 3 }
-  const html = renderBoard({ ...board, changes: null, messages: {} })
+  const board = { runs: [run], design: [], focus: { ref: '#12', title: 'Retries' }, isEnabled: true, now: 5000, refreshSeconds: 3 }
+  const html = renderBoard({ ...board, changes: {}, messages: {} })
 
   expect(html.includes('Retry &lt;policy&gt;')).toBe(true)
   expect(html.includes('#12 Retries')).toBe(true)
@@ -669,16 +928,16 @@ test('a card moves with its teams and the verdict of the tests', () => {
 
   const full = renderBoard({
     ...board,
-    changes: { at: 4000, isCut: false, files: parseDiff(DIFF).map(file => ({ ...file, owner: file.path.startsWith('src/') ? 'implementers' : null, taskIds: ['T1'] })) },
-    messages: { 'm1.md': '# Message\n\nWrite the <tests> of T1.' },
+    changes: { r1: { at: 4000, isCut: false, files: parseDiff(DIFF).map(file => ({ ...file, owner: file.path.startsWith('src/') ? 'implementers' : null, taskIds: ['T1'] })) } },
+    messages: { 'r1/m1.md': '# Message\n\nWrite the <tests> of T1.' },
   })
 
-  // The log's entry opens on what the agent was given.
-  expect(full.includes('<details id="m:m1.md"><summary>')).toBe(true)
+  // The log's entry opens on what the agent was given, under the run's id.
+  expect(full.includes('<details id="m:r1/m1.md"><summary>')).toBe(true)
   expect(full.includes('Write the &lt;tests&gt; of T1.')).toBe(true)
   // Each file the run changed, with whose it is, its counts and its lines.
   expect(full.includes('2 files changed since the run started')).toBe(true)
-  expect(full.includes('<details class="file" id="f:src/retry.ts">')).toBe(true)
+  expect(full.includes('<details class="file" id="f:r1/src/retry.ts">')).toBe(true)
   expect(full.includes('<code>src/retry.ts</code><span class="chip">implementers</span><span class="chip">T1</span>')).toBe(true)
   expect(full.includes('<span class="a">+// &lt;done&gt;</span>')).toBe(true)
   expect(full.includes('<span class="d">-gone</span>')).toBe(true)
@@ -1031,8 +1290,9 @@ test('a stage whose returns are used asks the lead: retry, continue or stop', as
     await engine.settle()
   }
 
-  expect(engine.prompts.at(-1)?.startsWith('Run ' + next + ' waits on your answer to q1.')).toBe(true)
-  expect((await $.tool.call(call('answer', { question_id: 'q1', answer: 'stop, it can wait' }))).result).toBe('Recorded: the run stops, and its last message follows.')
+  // A question's id is the session's: the second run's first one is q3.
+  expect(engine.prompts.at(-1)?.startsWith('Run ' + next + ' waits on your answer to q3.')).toBe(true)
+  expect((await $.tool.call(call('answer', { question_id: 'q3', answer: 'stop, it can wait' }))).result).toBe('Recorded: the run stops, and its last message follows.')
   await engine.settle()
   expect(engine.prompts.at(-1)?.startsWith('Run ' + next + ' stopped at tests: tests still fails after 1 return to build.')).toBe(true)
   expect(runOf(engine).phase).toBe('stopped')
@@ -1053,8 +1313,8 @@ test('/atelier stop ends the run with one message, frees the orchestrator, and i
   const dispatched = $.tool.call(call('dispatch', { team: 'testers' }, orch))
 
   await engine.settle(2)
-  // A second run waits for this one.
-  expect((await $.tool.run(starting(TASKS))).deny?.startsWith('Run ' + id + ' is still under way, at build.')).toBe(true)
+  // Outside git a run works in the session's folder: a second one waits for it.
+  expect((await $.tool.run(starting(TASKS))).deny).toBe('Run ' + id + ' is still under way, at build. It works in the session\'s folder, and a second run would share it: a run there goes alone. Wait for its last message, or have the person stop it with /atelier stop.')
 
   const before = engine.prompts.length
 
@@ -1591,10 +1851,17 @@ test('the orchestrator sets how many agents a team gets, within its bounds', asy
   expect(again.includes('implementers-1 (T1, T3): completed\ncode written')).toBe(true)
 
   // Once they have reported, a new dispatch is a new agent; none asked for is the team's min.
-  void $.tool.call(call('dispatch', { team: 'implementers', agents: 0 }, orchestrator))
+  const third = $.tool.call(call('dispatch', { team: 'implementers', agents: 0 }, orchestrator))
+
   await engine.tick()
-  expect(engine.spawned.filter(agent => agent.type === 'atelier:implementer').map(agent => agent.description.replace(/ \(.*/, '')).at(-1)).toBe('atelier implementers-3 on T1, T2, T3')
+
+  const fresh = engine.spawned.filter(agent => agent.type === 'atelier:implementer').at(-1)
+
+  expect(fresh?.description.replace(/ \(.*/, '')).toBe('atelier implementers-3 on T1, T2, T3')
   expect((await $.tool.call(call('dispatch', { team: 'docs' }, orchestrator))).deny?.includes('teams of your stage: all, implementers, testers.')).toBe(true)
+  // Its agent reports, and the call ends with the test.
+  await $.agent.report(report(fresh?.agentId ?? '', 'atelier:implementer', 'code written'))
+  expect(String((await third).result).includes('implementers-3 (T1, T2, T3): completed')).toBe(true)
 })
 
 test('with no config the project is read: each toolchain has its testers and its tests', async ($, on) => {
@@ -1639,7 +1906,8 @@ test('with no config the project is read: each toolchain has its testers and its
 
   const orchestrator = engine.agent('build orchestrator')?.agentId ?? ''
 
-  void $.tool.call(call('dispatch', {}, orchestrator))
+  const dispatched = $.tool.call(call('dispatch', {}, orchestrator))
+
   await engine.tick()
   expect(engine.agent('testers-rust-1')?.type).toBe('atelier:testers-rust')
   expect(engine.agent('testers-rust-1')?.description.includes('on T1 (')).toBe(true)
@@ -1651,6 +1919,13 @@ test('with no config the project is read: each toolchain has its testers and its
 
   expect((await $.tool.call(call('Write', { file_path: 'web/src/button.test.js', content: 'x' }, implementer))).deny?.includes('belongs to the testers-node')).toBe(true)
   expect((await $.tool.call(call('Write', { file_path: 'backend/tests/retry.rs', content: 'x' }, implementer))).deny?.includes('belongs to the testers-rust')).toBe(true)
+
+  // Its agents report, and the call ends with their reports.
+  for (const agent of engine.spawned.filter(item => item.agentId !== orchestrator)) {
+    await $.agent.report(report(agent.agentId, agent.type, 'done'))
+  }
+
+  expect(String((await dispatched).result).includes('testers-rust-1 (T1): completed')).toBe(true)
 
   // The tests stage runs every toolchain's command, one after the other.
   await $.agent.report(report(orchestrator, 'atelier:orchestrator-build', 'Built.'))
@@ -1897,6 +2172,819 @@ test('what atelier writes around the person\'s part of a prompt is the prompt it
 })
 
 /** A server that plays editor/server.mjs: it says what it is told to as it starts. */
+/** The text of every row of the band. */
+const bandText = async ($: Engine): Promise<string> => {
+  const ui = await $.ui.mount({ ...BAND, surface: 'terminal' })
+  const rows = (await ui.findAll({ type: 'Text' })).map(row => row.text).join('\n')
+
+  await ui.unmount()
+
+  return rows
+}
+
+test('a run in git works in a worktree of its own, its agents and commands there, and is committed there when done', async ($, on) => {
+  const engine = world(on, {
+    '.atelier/atelier.yml': 'stages: [design, build, tests]\ntest: { command: npm test }',
+    '.atelier/specs/retry.md': '# Retry policy\n\nretry(fn, times) calls fn again.',
+    '.atelier/.gitignore': 'runs/\n*.log',
+  })
+  const repo = engine.setRepo()
+  const path = '/proj/.atelier/worktrees/retry'
+
+  engine.setDiff('a'.repeat(40), DIFF)
+  // The session's folder has a change of its own; what is under .atelier/ is atelier's, and left out.
+  repo.dirty.set('', ' M src/app.ts\n?? .atelier/specs/retry.md\n')
+  await $.session.start(SESSION)
+  expect(((await $.command.run(command('on'))).context?.[0] ?? '').includes('\nStack. Inside a git repository a run works in a git worktree of its own')).toBe(true)
+
+  const started = String((await $.tool.run(starting(TASKS))).result)
+
+  expect(started.includes('It works in a new layer of the stack, retry: a git worktree at ' + path + ', on the branch atelier/retry, stacked on main. You stay in this folder.')).toBe(true)
+  expect(started.includes('This folder has 1 uncommitted change (outside .atelier/) that the new worktree does not have: it starts from the last commit of main.')).toBe(true)
+  expect(engine.gits.includes('worktree add -b atelier/retry ' + path + ' main')).toBe(true)
+  // The worktrees atelier makes are no part of the project's history; the person's own lines stay.
+  expect(engine.files.get('.atelier/.gitignore')).toBe('runs/\n*.log\nworktrees/\n')
+  // The board's Changes are read in the worktree, and kept with the run's records.
+  expect(engine.snapshots).toEqual([path])
+  await engine.settle()
+  expect([runOf(engine).layer, runOf(engine).cwd, runOf(engine).branch]).toEqual(['retry', path, 'atelier/retry'])
+
+  const id = runOf(engine).id
+  const orchestrator = engine.agent('build orchestrator')
+  const orch = orchestrator?.agentId ?? ''
+
+  expect(orchestrator?.cwd).toBe(path)
+  expect(orchestrator?.prompt.includes('You work in ' + path + ', a git worktree on the branch atelier/retry: every path of the tasks is relative to that folder, and you write nothing outside it. Do not commit, switch branch, push or rebase')).toBe(true)
+  // The spec is not in the worktree: its path is given whole.
+  expect(orchestrator?.prompt.includes('/proj/.atelier/specs/retry.md')).toBe(true)
+
+  const dispatched = $.tool.call(call('dispatch', {}, orch))
+
+  await engine.settle(2)
+
+  const [impl1] = engine.agents('atelier:implementer').map(agent => agent.agentId)
+
+  expect(engine.spawned.length).toBe(5)
+  expect(engine.spawned.every(agent => agent.cwd === path)).toBe(true)
+  expect(engine.agent('implementers-1')?.prompt.includes('You work in ' + path)).toBe(true)
+
+  // Paths are judged in the worktree: nothing is written outside it, whatever the team; inside, each team writes its own files.
+  expect((await $.tool.call(call('Write', { file_path: '/proj/src/retry.ts', content: 'x' }, impl1))).deny).toBe(
+    'atelier: /proj/src/retry.ts is outside ' + path + ', the worktree this run works in. Write there alone: every path of your tasks is relative to that folder.',
+  )
+  expect((await $.tool.call(call('Edit', { file_path: '/proj/README.md' }, orch))).deny?.includes('is outside ' + path)).toBe(true)
+  expect((await $.tool.call(call('Write', { file_path: path + '/tests/retry.test.ts', content: 'x' }, impl1))).deny?.includes('tests/retry.test.ts belongs to the testers')).toBe(true)
+  expect((await $.tool.call(call('Write', { file_path: path + '/.atelier/runs/x.md', content: 'x' }, impl1))).deny?.includes('records')).toBe(true)
+  expect((await $.tool.call(call('Write', { file_path: path + '/src/retry.ts', content: 'x' }, impl1))).deny).toBe(undefined)
+  expect((await $.tool.call(call('Write', { file_path: 'src/retry.ts', content: 'x' }, impl1))).deny).toBe(undefined)
+  // The lead is no agent of the run, and stays in the session's folder.
+  expect((await $.tool.call(call('Write', { file_path: '/proj/notes.md', content: 'x' }))).deny).toBe(undefined)
+
+  for (const agent of engine.spawned.filter(agent => agent.agentId !== orch)) {
+    await $.agent.report(report(agent.agentId, agent.type, 'done'))
+  }
+
+  await dispatched
+  // The band and the board say where the run works.
+  expect((await bandText($)).includes(' · ⎇ atelier/retry')).toBe(true)
+  expect(engine.files.get('.atelier/runs/board.html')?.includes(' &middot; layer <b>retry</b> on the branch <b>atelier/retry</b>')).toBe(true)
+  expect(engine.files.get('.atelier/runs/board.html')?.includes('<h2>Stack</h2>')).toBe(true)
+
+  // The tests run in the worktree; then the run is done, and its work is committed there under the spec's title.
+  repo.dirty.set(path, ' M src/retry.ts\n?? tests/retry.test.ts\n')
+  await $.agent.report(report(orch, 'atelier:orchestrator-build', 'Built T1 and T2.'))
+  await engine.settle()
+  expect(engine.commands).toEqual(['sh -c npm test'])
+  expect(engine.cwds).toEqual([path])
+  expect(runOf(engine).phase).toBe('done')
+  expect(engine.gits.filter(line => /: (add|diff|commit)/.test(line))).toEqual([
+    path + ': add -A -- :/ :(exclude).atelier/runs',
+    path + ': diff --cached --quiet',
+    path + ': commit -m Retry policy -m Made by atelier run ' + id + '.',
+  ])
+  expect(repo.branches.get('atelier/retry')).toBe(sha(1))
+  expect(engine.prompts.at(-1)?.includes(
+    '\n\nLayer retry: the branch atelier/retry, in ' + path + ', stacked on main. atelier committed the run\'s work there as 0000001 (Retry policy). Push the branch or open a pull request only when the person asks. To fix this layer, start a run with layer set to retry.\n\n',
+  )).toBe(true)
+
+  // The status lists the stack, and a base that moved is a rebase to do.
+  repo.behind.set('atelier/retry..main', 2)
+
+  const status = String((await $.tool.call(call('status'))).result)
+
+  expect(status.includes('Stack, the bottom first:\n  retry: branch atelier/retry, on main, last commit 0000001, in ' + path + '; main has 2 commits it has not: it needs a rebase')).toBe(true)
+  expect(status.includes('Run ' + id + ' (.atelier/specs/retry.md), in layer retry on the branch atelier/retry: done')).toBe(true)
+  expect((await $.command.run(command('status'))).text?.includes('Stack, the bottom first:')).toBe(true)
+})
+
+test('a run stacks on the layer made last, on the one named, on the session\'s branch, or works in a layer again', async ($, on) => {
+  const engine = world(on, {
+    '.atelier/atelier.yml': 'stages: [design, build]',
+    '.atelier/specs/retry.md': '# Retry',
+    '.atelier/specs/backoff.md': '# Backoff',
+  })
+  const repo = engine.setRepo()
+  const at = (name: string) => '/proj/.atelier/worktrees/' + name
+  const start = async (spec: string, input: Record<string, unknown> = {}) =>
+    $.tool.run({ tool: 'mcp__atelier__start', spec_path: '.atelier/specs/' + spec + '.md', tasks: TASKS, ...input } as never)
+  const end = async () => {
+    await engine.settle()
+    await $.agent.report(report(engine.agents('atelier:orchestrator-build').at(-1)?.agentId ?? '', 'atelier:orchestrator-build', 'Built.'))
+    await engine.settle()
+    expect(runOf(engine).phase).toBe('done')
+  }
+
+  await $.session.start(SESSION)
+  await $.command.run(command('on'))
+
+  // On and layer go apart, and name a layer the stack has.
+  expect((await start('retry', { on: 'base', layer: 'retry' })).deny).toBe('on and layer go apart: on stacks a new layer on another one, layer works in an existing layer again. Give one of them.')
+  expect((await start('retry', { on: 'nope' })).deny).toBe('There is no layer "nope" to stack on (it has none yet); on: base stacks the run on the session\'s own branch.')
+  expect((await start('retry', { layer: 'retry' })).deny).toBe('There is no layer "retry" in this session\'s stack (it has none yet).')
+
+  // The first layer is on the session's branch.
+  expect(String((await start('retry')).result).includes('stacked on main.')).toBe(true)
+  await end()
+
+  // The next one is on the layer made last; what that one has uncommitted is not in it.
+  repo.dirty.set(at('retry'), '?? notes.txt\n')
+
+  const second = String((await start('backoff')).result)
+
+  expect(second.includes('It works in a new layer of the stack, backoff: a git worktree at ' + at('backoff') + ', on the branch atelier/backoff, stacked on layer retry (atelier/retry).')).toBe(true)
+  expect(second.includes('Layer retry has 1 uncommitted change in its worktree that the new layer does not have: it starts from the last commit of atelier/retry.')).toBe(true)
+  expect(engine.gits.includes('worktree add -b atelier/backoff ' + at('backoff') + ' atelier/retry')).toBe(true)
+  await end()
+
+  // on: base, on the session's branch, under a name made unique.
+  expect(String((await start('retry', { on: 'base' })).result).includes('new layer of the stack, retry-2: a git worktree at ' + at('retry-2') + ', on the branch atelier/retry-2, stacked on main.')).toBe(true)
+  await end()
+
+  // on a layer named, not the last one.
+  expect(String((await start('backoff', { on: 'retry' })).result).includes('backoff-2: a git worktree at ' + at('backoff-2') + ', on the branch atelier/backoff-2, stacked on layer retry (atelier/retry).')).toBe(true)
+  await end()
+  expect((await start('retry', { on: 'nope' })).deny?.includes('(its layers: retry, backoff, retry-2, backoff-2)')).toBe(true)
+
+  // layer: the run works in that layer again, and no worktree is made.
+  const adds = engine.gits.filter(line => line.startsWith('worktree add')).length
+  const again = String((await start('retry', { layer: 'retry' })).result)
+
+  expect(again.includes('It works in layer retry again: its worktree at ' + at('retry') + ', on the branch atelier/retry.')).toBe(true)
+  expect(again.includes('Its worktree has 1 uncommitted change: the run works over what is there, and the commit at its end takes it in too.')).toBe(true)
+  expect(engine.gits.filter(line => line.startsWith('worktree add')).length).toBe(adds)
+  await end()
+  expect([runOf(engine).layer, runOf(engine).cwd]).toEqual(['retry', at('retry')])
+  expect(repo.commits.at(-1)?.folder).toBe(at('retry'))
+
+  const status = String((await $.tool.call(call('status'))).result)
+
+  expect(status.includes('  retry: branch atelier/retry, on main, last commit 0000001, in ' + at('retry'))).toBe(true)
+  expect(status.includes('  backoff: branch atelier/backoff, on layer retry (atelier/retry), no commit yet')).toBe(true)
+})
+
+test('the person\'s hooks make and set up the worktree with the ATELIER_ variables, and one that fails refuses the start', async ($, on) => {
+  const create = 'wt switch --create "$ATELIER_BRANCH" --base "$ATELIER_BASE" --no-cd --yes'
+  const engine = world(on, {
+    '.atelier/atelier.yml': ['stages: [design, build]', 'worktree:', '  create: ' + JSON.stringify(create), '  setup: npm ci', '  timeout_seconds: 120'].join('\n'),
+    '.atelier/specs/retry.md': '# Retry',
+  })
+  const repo = engine.setRepo('trunk')
+
+  await $.session.start(SESSION)
+  await $.command.run(command('on'))
+
+  // The create command fails: no worktree, no layer.
+  engine.setHookExit(create, 1)
+
+  const failed = (await $.tool.run(starting(TASKS))).deny ?? ''
+
+  expect(failed).toBe('worktree.create failed, and no worktree was made for the run (exit 1). What it printed:\nhook failed here')
+  expect(engine.hooks).toEqual([
+    {
+      command: create,
+      cwd: '/proj',
+      env: { ATELIER_LAYER: 'retry', ATELIER_BRANCH: 'atelier/retry', ATELIER_BASE: 'trunk', ATELIER_WORKTREE: '/proj/.atelier/worktrees/retry', ATELIER_RUN: expect.stringMatching(/^retry-/), ATELIER_ROOT: '/proj' },
+    },
+  ])
+
+  // It makes the worktree, and the setup fails there: the start is refused, the worktree left to the person.
+  engine.setHookExit(create, 0)
+  engine.setHookExit('npm ci', 1)
+  expect((await $.tool.run(starting(TASKS))).deny).toBe(
+    'worktree.setup failed in /wt/retry, so the run did not start and no layer was added to the stack. The worktree is left there, on the branch atelier/retry, for the person to look at; git worktree remove --force /wt/retry and git branch -D atelier/retry take it away (exit 1). What it printed:\nhook failed here',
+  )
+  expect(engine.hooks.at(-1)?.cwd).toBe('/wt/retry')
+  expect(engine.hooks.at(-1)?.env.ATELIER_WORKTREE).toBe('/wt/retry')
+
+  // The name is free again only with a number: the branch is there.
+  engine.setHookExit('npm ci', 0)
+  expect(String((await $.tool.run(starting(TASKS))).result).includes('retry-2: a git worktree at /wt/retry-2, on the branch atelier/retry-2, stacked on trunk.')).toBe(true)
+  expect(engine.hooks.slice(-2).map(hook => [hook.command, hook.cwd, hook.env.ATELIER_LAYER, hook.env.ATELIER_WORKTREE])).toEqual([
+    [create, '/proj', 'retry-2', '/proj/.atelier/worktrees/retry-2'],
+    ['npm ci', '/wt/retry-2', 'retry-2', '/wt/retry-2'],
+  ])
+  await engine.settle()
+  expect(runOf(engine).cwd).toBe('/wt/retry-2')
+  // A worktree a command makes is its own: atelier writes no line for it, nor runs git worktree add.
+  expect(engine.files.get('.atelier/.gitignore')).toBe('runs/\n')
+  expect(engine.gits.some(line => line.startsWith('worktree add'))).toBe(false)
+  expect(repo.worktrees.map(tree => tree.path)).toEqual(['/wt/retry', '/wt/retry-2'])
+})
+
+test('the commit at the end: nothing to commit, a commit that fails, and a stopped run that commits nothing', async ($, on) => {
+  const engine = world(on, { '.atelier/atelier.yml': 'stages: [design, build]', '.atelier/specs/retry.md': 'No heading here.' })
+  const repo = engine.setRepo()
+  const path = '/proj/.atelier/worktrees/retry'
+  const built = async () => {
+    await engine.settle()
+    await $.agent.report(report(engine.agents('atelier:orchestrator-build').at(-1)?.agentId ?? '', 'atelier:orchestrator-build', 'Built.'))
+    await engine.settle()
+  }
+
+  await $.session.start(SESSION)
+  await $.command.run(command('on'))
+
+  // Nothing changed in the worktree: no commit.
+  await $.tool.run(starting(TASKS))
+  await built()
+  expect(engine.prompts.at(-1)?.includes('There was nothing to commit: the run left no change in the worktree.')).toBe(true)
+  expect(engine.gits.some(line => line.includes(': commit'))).toBe(false)
+
+  // git refuses the commit: the work stays, and git's words reach the lead.
+  repo.dirty.set(path, ' M src/retry.ts\n')
+  repo.commitExit = 128
+  await $.tool.run(starting(TASKS, { layer: 'retry' }))
+  await built()
+  expect(engine.prompts.at(-1)?.includes('The commit failed, so the work is left uncommitted in the worktree, where nothing is lost; what git said is below.')).toBe(true)
+  expect(engine.prompts.at(-1)?.includes('git commit (exit 128). What it printed:\nAuthor identity unknown')).toBe(true)
+  // With no heading in the spec, the commit is named after the layer.
+  expect(engine.gits.at(-1)).toBe(path + ': commit -m retry -m Made by atelier run ' + runOf(engine).id + '.')
+
+  // A run stopped commits nothing.
+  repo.commitExit = 0
+
+  const commands = engine.gits.length
+
+  await $.tool.run(starting(TASKS, { layer: 'retry' }))
+  await engine.settle()
+  await $.command.run(command('stop'))
+  await engine.settle()
+  expect(engine.prompts.at(-1)?.includes('Layer retry: the branch atelier/retry, in ' + path + ', stacked on main. The run stopped, so atelier committed nothing: its work is left uncommitted in the worktree.')).toBe(true)
+  expect(engine.gits.slice(commands).some(line => / (add|commit) /.test(line))).toBe(false)
+  expect(repo.commits).toEqual([])
+})
+
+test('a run\'s records are written in the session\'s folder whatever loop raised the hook, and its commit never carries .atelier/runs', async ($, on) => {
+  const engine = world(on, {
+    '.atelier/atelier.yml': 'stages: [design, build]\nworktree: { dir: ../trees }',
+    '.atelier/specs/retry.md': '# Retry policy',
+  })
+  const repo = engine.setRepo()
+  const path = '/trees/retry'
+
+  // The world resolves what a hook raised for an agent names relatively in that agent's folder, as the engine does.
+  expect(HERE).not.toBe('')
+  await $.session.start(SESSION)
+  await $.command.run(command('on'))
+  await $.tool.run(starting(TASKS))
+  await engine.settle()
+
+  const id = runOf(engine).id
+  const orch = engine.agent('build orchestrator')?.agentId ?? ''
+  const dispatched = $.tool.call(call('dispatch', {}, orch))
+
+  await engine.settle(2)
+  expect(engine.spawned.length).toBeGreaterThan(1)
+  expect(engine.spawned.every(agent => agent.cwd === path)).toBe(true)
+
+  for (const agent of engine.spawned.filter(item => item.agentId !== orch)) {
+    await $.agent.report(report(agent.agentId, agent.type, 'notes of ' + agent.agentId))
+  }
+
+  await dispatched
+  // The work in the worktree; a spec of the project's beside it; and a record something else left there.
+  engine.files.set(path + '/src/retry.ts', 'export const retry = () => 1\n')
+  engine.files.set(path + '/.atelier/specs/next.md', '# Next\n')
+  engine.files.set(path + '/.atelier/runs/' + id + '/messages/stray.md', 'stray')
+  repo.dirty.set(path, ' M src/retry.ts\n?? .atelier/\n')
+  await $.agent.report(report(orch, 'atelier:orchestrator-build', 'Built T1 and T2.'))
+  await engine.settle()
+  expect(runOf(engine).phase).toBe('done')
+
+  // Each agent's report is a record of the session's folder, and the board shows it from there.
+  const names = [...engine.files.keys()]
+
+  expect(names.filter(name => name.startsWith('.atelier/runs/' + id + '/messages/') && name.endsWith('-report.md')).length).toBe(engine.spawned.length)
+  expect(names.includes('.atelier/runs/' + id + '/report.md')).toBe(true)
+  expect(names.includes('.atelier/runs/' + id + '/state.json')).toBe(true)
+  expect(engine.files.get('.atelier/runs/board.html')?.includes('notes of ' + (engine.agent('implementers-1')?.agentId ?? '?'))).toBe(true)
+  // Nothing of the run's is in the worktree: what is there under .atelier/ is what the test put.
+  expect(names.filter(name => name.startsWith(path + '/.atelier/'))).toEqual([path + '/.atelier/specs/next.md', path + '/.atelier/runs/' + id + '/messages/stray.md'])
+  // The commit takes the work and the rest of .atelier/, never a record; its title is the spec's, read in the session's folder.
+  expect(engine.gits.filter(line => line.startsWith(path + ': add'))).toEqual([path + ': add -A -- :/ :(exclude).atelier/runs'])
+  expect(repo.commits).toEqual([{ folder: path, message: ['Retry policy', 'Made by atelier run ' + id + '.'], files: ['.atelier/specs/next.md', 'src/retry.ts'] }])
+})
+
+test('/atelier drop removes a layer\'s worktree and keeps its branch, and refuses while it is in use', async ($, on) => {
+  const engine = world(on, {
+    '.atelier/atelier.yml': 'stages: [design, build]\nworktree: { teardown: make clean }',
+    '.atelier/specs/retry.md': '# Retry',
+    '.atelier/specs/backoff.md': '# Backoff',
+  })
+  const repo = engine.setRepo()
+  const at = (name: string) => '/proj/.atelier/worktrees/' + name
+  const drop = async (args: string) => (await $.command.run(command('drop ' + args))).text ?? ''
+
+  await $.session.start(SESSION)
+  await $.command.run(command('on'))
+  expect(await drop('retry')).toBe('There is no layer "retry". This session\'s stack has no layer.')
+  await $.tool.run(starting(TASKS))
+  await engine.settle()
+  await $.agent.report(report(engine.agent('build orchestrator')?.agentId ?? '', 'atelier:orchestrator-build', 'Built.'))
+  await engine.settle()
+  await $.tool.run({ tool: 'mcp__atelier__start', spec_path: '.atelier/specs/backoff.md', tasks: TASKS } as never)
+  await engine.settle()
+
+  const id = runOf(engine).id
+
+  // A run under way in it, or a layer stacked on it, keeps it.
+  expect(await drop('backoff')).toBe('Run ' + id + ' is under way in layer backoff: nothing was removed. /atelier stop backoff stops it first.')
+  await $.command.run(command('stop'))
+  await engine.settle()
+  expect(await drop('retry')).toBe('Layer retry has backoff stacked on it: nothing was removed. Drop that layer first.')
+  expect(await drop('')).toBe('Usage: /atelier drop <layer> [force]. The layers of this session\'s stack: retry, backoff.')
+
+  // What is uncommitted there is kept, unless force.
+  repo.dirty.set(at('backoff'), ' M src/backoff.ts\n')
+  expect(await drop('backoff')).toBe('The worktree of layer backoff at ' + at('backoff') + ' has 1 uncommitted change: nothing was removed. Commit what is to keep there, or /atelier drop backoff force removes the worktree as it is.')
+
+  // A teardown that fails keeps it too, unless force.
+  repo.dirty.delete(at('backoff'))
+  engine.setHookExit('make clean', 2)
+  expect((await drop('backoff')).startsWith('worktree.teardown failed in ' + at('backoff') + ', so the worktree was not removed; /atelier drop backoff force removes it anyway (exit 2).')).toBe(true)
+  expect(engine.hooks.at(-1)).toEqual({
+    command: 'make clean',
+    cwd: at('backoff'),
+    env: { ATELIER_LAYER: 'backoff', ATELIER_BRANCH: 'atelier/backoff', ATELIER_BASE: 'atelier/retry', ATELIER_WORKTREE: at('backoff'), ATELIER_RUN: id, ATELIER_ROOT: '/proj' },
+  })
+  repo.dirty.set(at('backoff'), ' M src/backoff.ts\n')
+  expect(await drop('backoff force')).toBe('Layer backoff is dropped: its worktree at ' + at('backoff') + ' is removed, and its branch atelier/backoff is kept.')
+  expect(engine.gits.at(-1)).toBe('worktree remove --force ' + at('backoff'))
+  expect(repo.branches.has('atelier/backoff')).toBe(true)
+
+  // A worktree removed by hand: the layer goes out of the stack, git forgets it.
+  engine.setHookExit('make clean', 0)
+  repo.worktrees = []
+  expect(await drop('retry')).toBe('The worktree of layer retry at ' + at('retry') + ' was already gone: the layer is out of the stack, and its branch atelier/retry is kept.')
+  expect(engine.gits.at(-1)).toBe('worktree prune')
+  expect(String((await $.tool.call(call('status'))).result).includes('Stack, the bottom first')).toBe(false)
+  expect((await $.command.run(command('nope'))).text?.includes('  drop    drop <layer> removes the worktree of a layer of the stack')).toBe(true)
+})
+
+test('a session in a subfolder of the repository works in that subfolder of the worktree, which git spells its own way', async ($, on) => {
+  const engine = world(on, { '.atelier/atelier.yml': 'stages: [design, build]', '.atelier/specs/retry.md': '# Retry' })
+  const repo = engine.setRepo()
+  const tree = '/real/proj/.atelier/worktrees/retry'
+
+  repo.prefix = 'packages/web/'
+  repo.spelled = ['/proj/', '/real/proj/']
+  await $.session.start(SESSION)
+  await $.command.run(command('on'))
+
+  const started = String((await $.tool.run(starting(TASKS))).result)
+
+  // The layer is the worktree as git lists it; the run's folder is the session's subfolder in it.
+  expect(started.includes('a git worktree at ' + tree + ', on the branch atelier/retry')).toBe(true)
+  expect(started.includes('Its folder there is ' + tree + '/packages/web, as this one is of the repository.')).toBe(true)
+  await engine.settle()
+  expect(runOf(engine).cwd).toBe(tree + '/packages/web')
+  expect(engine.agent('build orchestrator')?.cwd).toBe(tree + '/packages/web')
+  await $.command.run(command('stop'))
+  await engine.settle()
+  // Found by its folder as git spells it, it is worked in again, then dropped.
+  expect(String((await $.tool.run(starting(TASKS, { layer: 'retry' }))).result).includes('It works in layer retry again')).toBe(true)
+  await $.command.run(command('stop'))
+  await engine.settle()
+  expect((await $.command.run(command('drop retry'))).text).toBe('Layer retry is dropped: its worktree at ' + tree + ' is removed, and its branch atelier/retry is kept.')
+  expect(engine.gits.at(-1)).toBe('worktree remove ' + tree)
+})
+
+test('outside git, or with worktree.enabled false, a run works in the session\'s folder as before', async ($, on) => {
+  const engine = world(on, { '.atelier/atelier.yml': 'stages: [design, build]\ntest: { command: npm test }', '.atelier/specs/retry.md': '# Retry' })
+
+  await $.session.start(SESSION)
+  await $.command.run(command('on'))
+  // Not a repository: no stack to name.
+  expect((await $.tool.run(starting(TASKS, { on: 'base' }))).deny).toBe('This folder is not in a git repository: a run works in the session\'s folder, and there is no stack. Start it without on and layer.')
+
+  const started = String((await $.tool.run(starting(TASKS))).result)
+
+  expect(started.includes('layer')).toBe(false)
+  await engine.settle()
+  expect([runOf(engine).layer, runOf(engine).cwd, runOf(engine).branch]).toEqual(['', '', ''])
+  expect(engine.agent('build orchestrator')?.cwd).toBe('')
+  expect(engine.agent('build orchestrator')?.prompt.includes('You work in')).toBe(false)
+  expect(engine.snapshots).toEqual([''])
+  // Outside a worktree, a path outside the project is not the guard's to judge.
+  expect((await $.tool.call(call('Write', { file_path: '/elsewhere/notes.md', content: 'x' }, engine.agent('build orchestrator')?.agentId))).deny).toBe(undefined)
+  await $.agent.report(report(engine.agent('build orchestrator')?.agentId ?? '', 'atelier:orchestrator-build', 'Built.'))
+  await engine.settle()
+  expect(engine.prompts.at(-1)?.includes('Layer ')).toBe(false)
+  expect(engine.gits.some(line => /^(worktree|commit|add)/.test(line))).toBe(false)
+})
+
+test('worktree.enabled false: a run in a repository works in the session\'s folder, and the lead is told of no stack', async ($, on) => {
+  const engine = world(on, { '.atelier/atelier.yml': 'stages: [design, build]\nworktree: { enabled: false }', '.atelier/specs/retry.md': '# Retry' })
+
+  engine.setRepo()
+  await $.session.start(SESSION)
+  expect(((await $.command.run(command('on'))).context?.[0] ?? '').includes('Stack.')).toBe(false)
+  expect((await $.tool.run(starting(TASKS, { layer: 'retry' }))).deny).toBe('worktree.enabled is false in the config in force: a run works in the session\'s folder, and there is no stack. Start it without on and layer.')
+  await $.tool.run(starting(TASKS))
+  await engine.settle()
+  expect(runOf(engine).cwd).toBe('')
+  expect(engine.agent('build orchestrator')?.cwd).toBe('')
+  expect(engine.gits.some(line => line.startsWith('worktree'))).toBe(false)
+})
+
+test('a run 0.2.0 stored, with no layer and no stack, still loads, and the next run makes the first layer', async ($, on) => {
+  const engine = world(on, { '.atelier/atelier.yml': 'stages: [design, build]', '.atelier/specs/retry.md': '# Retry' })
+  const old = {
+    id: 'retry-old',
+    specPath: '.atelier/specs/retry.md',
+    startedAt: 0,
+    phase: 'done',
+    stage: 'build',
+    stages: DEFAULT_CONFIG.stages.slice(0, 2),
+    passes: [{ id: 1, stage: 'build', state: 'over', verdict: 'pass', startedAt: 0, endedAt: 10, from: '', sent: '', report: 'Built.', fix: '', decide: '', answer: '', outcome: 'passed' }],
+    returns: {},
+    granted: {},
+    returning: [],
+    tasks: [],
+    workers: [],
+    questions: [],
+    log: [],
+    tests: null,
+    base: null,
+  }
+
+  stored(on, old)
+  engine.setRepo()
+  await $.session.start(SESSION)
+  await $.command.run(command('on'))
+  await engine.settle()
+
+  const run = runOf(engine)
+
+  expect([run.phase, run.layer, run.cwd, run.branch]).toEqual(['done', '', '', ''])
+  expect(run.passes.length).toBe(1)
+  expect(String((await $.tool.call(call('status'))).result).includes('Run retry-old (.atelier/specs/retry.md): done')).toBe(true)
+  expect((await $.command.run(command('drop retry'))).text).toBe('There is no layer "retry". This session\'s stack has no layer.')
+  expect(String((await $.tool.run(starting(TASKS))).result).includes('new layer of the stack, retry: a git worktree')).toBe(true)
+})
+
+/** Every run as the mod last wrote it beside the board, in the order they started. */
+const runsOf = (engine: { files: Map<string, string> }): Run[] =>
+  [...engine.files].filter(([name]) => name.startsWith('.atelier/runs/') && name.endsWith('/state.json')).map(([, text]) => JSON.parse(text) as Run)
+
+/** The last run of a layer, as the mod last wrote it. */
+const inLayer = (engine: { files: Map<string, string> }, layer: string): Run => runsOf(engine).findLast(run => run.layer === layer) as Run
+
+test('two runs go side by side, each in its layer, with its own agents, folder, commands, questions and last message', async ($, on) => {
+  const engine = world(on, {
+    '.atelier/atelier.yml': 'stages: [design, build, tests]\ntest: { command: npm test }',
+    '.atelier/specs/retry.md': '# Retry policy',
+    '.atelier/specs/backoff.md': '# Backoff',
+  })
+  const repo = engine.setRepo()
+  const at = (name: string) => '/proj/.atelier/worktrees/' + name
+  const start = async (spec: string) => String((await $.tool.run({ tool: 'mcp__atelier__start', spec_path: '.atelier/specs/' + spec + '.md', tasks: TASKS } as never)).result)
+
+  await $.session.start(SESSION)
+  expect(((await $.command.run(command('on'))).context?.[0] ?? '').includes(' Several runs may be under way at once, one per layer, up to 3 (max_runs)')).toBe(true)
+  await start('retry')
+  await engine.settle()
+
+  const retry = inLayer(engine, 'retry')
+
+  // The layer below has a run under way: the new layer starts from its last commit, without what that run makes.
+  expect((await start('backoff')).includes('Layer retry has run ' + retry.id + ' under way: the new layer starts from its last commit, without what that run is making.')).toBe(true)
+  expect(engine.gits.includes('worktree add -b atelier/backoff ' + at('backoff') + ' atelier/retry')).toBe(true)
+  await engine.settle()
+
+  const backoff = inLayer(engine, 'backoff')
+  const [o1, o2] = engine.agents('atelier:orchestrator-build')
+
+  expect([inLayer(engine, 'retry').phase, backoff.phase]).toEqual(['running', 'running'])
+  expect([o1?.cwd, o2?.cwd]).toEqual([at('retry'), at('backoff')])
+  expect(o2?.description.includes(backoff.id)).toBe(true)
+
+  // An orchestrator's tool acts on its own run: the agents start in its worktree, and are that run's.
+  const dispatched = $.tool.call(call('dispatch', {}, o2?.agentId))
+
+  await engine.settle(2)
+
+  const team = engine.spawned.filter(agent => agent.description.endsWith('(' + backoff.id + ')') && agent.agentId !== o2?.agentId)
+
+  expect(team.length).toBe(4)
+  expect(team.every(agent => agent.cwd === at('backoff'))).toBe(true)
+  expect(inLayer(engine, 'backoff').workers.length).toBe(5)
+  expect(inLayer(engine, 'retry').workers.length).toBe(1)
+
+  // The write guard judges a path in the folder of the caller's run.
+  const impl = team.find(agent => agent.type === 'atelier:implementer')?.agentId
+
+  expect((await $.tool.call(call('Write', { file_path: at('retry') + '/src/backoff.ts', content: 'x' }, impl))).deny?.includes('is outside ' + at('backoff') + ', the worktree this run works in')).toBe(true)
+  expect((await $.tool.call(call('Write', { file_path: at('backoff') + '/src/backoff.ts', content: 'x' }, impl))).deny).toBe(undefined)
+  expect((await $.tool.call(call('Edit', { file_path: at('backoff') + '/src/backoff.ts' }, o1?.agentId))).deny?.includes('is outside ' + at('retry'))).toBe(true)
+
+  // Each agent's report lands in its run.
+  for (const agent of team) {
+    await $.agent.report(report(agent.agentId, agent.type, 'done'))
+  }
+
+  expect(String((await dispatched).result).includes('implementers-1')).toBe(true)
+  await engine.settle(1)
+  expect(inLayer(engine, 'backoff').workers.filter(worker => worker.status === 'done').length).toBe(4)
+  expect(inLayer(engine, 'retry').workers.map(worker => worker.status)).toEqual(['running'])
+
+  // A question of each run: its id is the session's, and its message names the run and its layer.
+  const asked1 = $.tool.call(call('escalate', { question: 'Which delay?' }, o1?.agentId))
+
+  await engine.settle(1)
+
+  const asked2 = $.tool.call(call('escalate', { question: 'How many tries?' }, o2?.agentId))
+
+  await engine.settle(1)
+  expect(engine.prompts.some(text => text.startsWith('The build orchestrator of run ' + retry.id + ', in layer retry, has a question (q1)'))).toBe(true)
+  expect(engine.prompts.some(text => text.startsWith('The build orchestrator of run ' + backoff.id + ', in layer backoff, has a question (q2)'))).toBe(true)
+
+  // The band: a row of steps for each run, led by its layer, and no branch on the first row.
+  const band = await bandText($)
+
+  expect(band.includes('⎇')).toBe(false)
+  expect(band.includes('retry  ✓ design ─ ● build')).toBe(true)
+  expect(band.includes('backoff  ✓ design ─ ● build')).toBe(true)
+  expect(band.includes('1 question for you')).toBe(true)
+
+  // The status: the stack, then each run under way; the lead's note, a line for each.
+  const status = String((await $.tool.call(call('status'))).result)
+
+  expect(status.includes('  retry: branch atelier/retry, on main, no commit yet, in ' + at('retry') + '; run ' + retry.id + ' is under way in it')).toBe(true)
+  expect(status.includes('2 runs under way, 3 at most at once (max_runs):\nRun ' + retry.id + ' (.atelier/specs/retry.md), in layer retry on the branch atelier/retry: at build')).toBe(true)
+  expect(status.includes('Run ' + backoff.id + ' (.atelier/specs/backoff.md), in layer backoff on the branch atelier/backoff: at build')).toBe(true)
+  expect(status.includes('  Question q2 waits for an answer: How many tries?')).toBe(true)
+  expect(((await $.prompt.submit(typed('Where are we?'))).context ?? []).join('\n').includes('2 runs under way (max_runs: 3):\n- run ' + retry.id + ' is at build, in layer retry (atelier/retry)')).toBe(true)
+
+  // Each question is answered by its id, whatever its run.
+  expect((await $.tool.call(call('answer', { question_id: 'q2', answer: 'Three.' }))).result).toBe('Sent to the orchestrator, which goes on.')
+  expect(String((await asked2).result)).toBe('Answer to q2: Three.')
+  expect((await $.tool.call(call('answer', { question_id: 'q1', answer: 'One second.' }))).result).toBe('Sent to the orchestrator, which goes on.')
+  expect(String((await asked1).result)).toBe('Answer to q1: One second.')
+  expect([inLayer(engine, 'retry').questions.map(question => question.id), inLayer(engine, 'backoff').questions.map(question => question.id)]).toEqual([['q1'], ['q2']])
+
+  // The board: the stack on top, then a block for each run, both open while under way.
+  const board = engine.files.get('.atelier/runs/board.html') ?? ''
+
+  expect(board.indexOf('<h2>Stack</h2>') < board.indexOf('<details class="run"')).toBe(true)
+  expect(board.includes('<details class="run" id="r:' + retry.id + '" open>')).toBe(true)
+  expect(board.includes('<details class="run" id="r:' + backoff.id + '" open>')).toBe(true)
+  expect(board.includes('<a href="#r:' + backoff.id + '"')).toBe(true)
+
+  // One run ends, its tests run and its work is committed in its worktree, while the other goes on.
+  repo.dirty.set(at('backoff'), ' M src/backoff.ts\n')
+  await $.agent.report(report(o2?.agentId ?? '', 'atelier:orchestrator-build', 'Built T1 and T2.'))
+  await engine.settle()
+  expect(engine.cwds).toEqual([at('backoff')])
+  expect([inLayer(engine, 'backoff').phase, inLayer(engine, 'retry').phase]).toEqual(['done', 'running'])
+  expect(repo.commits.map(commit => commit.folder)).toEqual([at('backoff')])
+  expect(engine.prompts.at(-1)?.startsWith('Run ' + backoff.id + ', in layer backoff, is done: it went through build, tests.')).toBe(true)
+
+  // The run that ended is closed on the board, after the one under way; the band reads as it does for one run.
+  const after = engine.files.get('.atelier/runs/board.html') ?? ''
+
+  expect(after.includes('<details class="run" id="r:' + backoff.id + '"><summary>')).toBe(true)
+  expect(after.indexOf('id="r:' + retry.id + '"') < after.indexOf('id="r:' + backoff.id + '"')).toBe(true)
+  expect((await bandText($)).includes(' · ⎇ atelier/retry')).toBe(true)
+  expect((await bandText($)).includes('retry  ✓')).toBe(false)
+  expect(String((await $.tool.call(call('status'))).result).includes('1 run under way, 3 at most at once (max_runs):\nRun ' + retry.id)).toBe(true)
+  expect(String((await $.tool.call(call('status'))).result).includes('The last run that ended:\nRun ' + backoff.id + ' (.atelier/specs/backoff.md), in layer backoff on the branch atelier/backoff: done')).toBe(true)
+
+  // Then the other, in its own worktree, with its own last message.
+  repo.dirty.set(at('retry'), ' M src/retry.ts\n')
+  await $.agent.report(report(o1?.agentId ?? '', 'atelier:orchestrator-build', 'Built.'))
+  await engine.settle()
+  expect(engine.cwds).toEqual([at('backoff'), at('retry')])
+  expect(repo.commits.map(commit => commit.folder)).toEqual([at('backoff'), at('retry')])
+  expect(engine.prompts.at(-1)?.startsWith('Run ' + retry.id + ', in layer retry, is done: it went through build, tests.')).toBe(true)
+  // What each changed was read in its own folder.
+  expect([...new Set(engine.snapshots)].sort()).toEqual([at('backoff'), at('retry')])
+})
+
+test('runs under way are capped by max_runs and one to a layer, and /atelier stop takes one by its id or layer, or all', async ($, on) => {
+  const engine = world(on, {
+    '.atelier/atelier.yml': 'stages: [design, build]\nmax_runs: 4',
+    '.atelier/specs/retry.md': '# Retry',
+    '.atelier/specs/backoff.md': '# Backoff',
+  })
+  const start = async (spec: string, input: Record<string, unknown> = {}) => {
+    const out = await $.tool.run({ tool: 'mcp__atelier__start', spec_path: '.atelier/specs/' + spec + '.md', tasks: TASKS, ...input } as never)
+
+    await engine.settle()
+
+    return out
+  }
+
+  engine.setRepo()
+  await $.session.start(SESSION)
+  await $.command.run(command('on'))
+  await start('retry')
+  await start('backoff')
+
+  // A layer has one run at a time.
+  expect((await start('retry', { layer: 'retry' })).deny).toBe(
+    'Run ' + inLayer(engine, 'retry').id + ' is under way in layer retry, at build, and a layer has one run at a time. Wait for its last message, have the person stop it with /atelier stop retry, or start this run in a layer of its own.',
+  )
+  await start('retry', { on: 'base' })
+  await start('backoff', { on: 'base' })
+
+  const names = ['retry', 'backoff', 'retry-2', 'backoff-2']
+  const ids = names.map(name => inLayer(engine, name).id)
+
+  expect(new Set(ids).size).toBe(4)
+
+  // The band: three rows of steps, then how many more.
+  const band = await bandText($)
+
+  expect(['retry  ', 'backoff  ', 'retry-2  '].every(label => band.includes(label))).toBe(true)
+  expect(band.includes('backoff-2  ')).toBe(false)
+  expect(band.includes('+1 more')).toBe(true)
+
+  // max_runs: no fifth.
+  expect((await start('retry', { on: 'base' })).deny).toBe(
+    '4 runs under way, as many as max_runs allows (4): ' + names.map((name, index) => ids[index] + ' in layer ' + name + ', at build').join('; ') +
+      '. Wait for the last message of one, or have the person stop one with /atelier stop <run id or layer>.',
+  )
+
+  // A run in the session's folder goes alone: with worktrees off, none starts beside the runs under way.
+  engine.files.set('.atelier/atelier.yml', 'stages: [design, build]\nmax_runs: 4\nworktree: { enabled: false }')
+  expect((await start('retry')).deny).toBe(
+    'Run ' + ids[0] + ' is still under way, at build. A new run would work in the session\'s folder (worktree.enabled is false): a run there goes alone. Wait for its last message, or have the person stop it with /atelier stop.',
+  )
+  engine.files.set('.atelier/atelier.yml', 'stages: [design, build]\nmax_runs: 4')
+
+  // Alone, /atelier stop lists them; a name it does not know too.
+  const list = names.map((name, index) => ids[index] + ' (layer ' + name + '), at build').join('; ')
+
+  expect((await $.command.run(command('stop'))).text).toBe('4 runs are under way: ' + list + '. /atelier stop <run id or layer> stops one, /atelier stop all stops them all.')
+  expect((await $.command.run(command('stop nope'))).text).toBe('No run under way is "nope". Under way: ' + list + '. /atelier stop <run id or layer> stops one, /atelier stop all stops them all.')
+
+  // An orchestrator of the first run waits on its agents.
+  const [o1] = engine.agents('atelier:orchestrator-build')
+  let isBack = false
+  const dispatched = $.tool.call(call('dispatch', {}, o1?.agentId)).then(out => {
+    isBack = true
+
+    return out
+  })
+
+  await engine.settle(2)
+
+  // By its layer: that run alone stops, its last message naming it and its layer; the other's call still waits.
+  expect((await $.command.run(command('stop backoff'))).text).toBe('Run ' + ids[1] + ' is stopped: its last message goes to the design lead. An orchestrator at work ends at its next tool call; an agent mid-task finishes its turn.')
+  await engine.settle()
+  expect(engine.prompts.at(-1)?.startsWith('Run ' + ids[1] + ', in layer backoff, stopped at build: the person stopped it.')).toBe(true)
+  expect(isBack).toBe(false)
+
+  // By its id.
+  expect((await $.command.run(command('stop ' + ids[2]))).text?.startsWith('Run ' + ids[2] + ' is stopped')).toBe(true)
+  await engine.settle()
+  expect(runsOf(engine).filter(run => run.phase === 'running').map(run => run.id)).toEqual([ids[0], ids[3]])
+
+  // All the others, each with its last message; the waiting call is freed.
+  const before = engine.prompts.length
+
+  expect((await $.command.run(command('stop all'))).text).toBe('Runs ' + ids[0] + ', ' + ids[3] + ' are stopped: the last message of each goes to the design lead. An orchestrator at work ends at its next tool call; an agent mid-task finishes its turn.')
+  expect(String((await dispatched).result).includes(': stopped')).toBe(true)
+  await engine.settle()
+  expect(engine.prompts.slice(before).map(text => text.slice(0, text.indexOf(':')))).toEqual(['Run ' + ids[0] + ', in layer retry, stopped at build', 'Run ' + ids[3] + ', in layer backoff-2, stopped at build'])
+  expect((await $.command.run(command('stop'))).text).toBe('No run is under way.')
+})
+
+test('the run the first 0.3.0 stored under way is one of the runs as atelier loads, and goes on beside a new one', async ($, on) => {
+  const engine = world(on, { '.atelier/atelier.yml': 'stages: [design, build]', '.atelier/specs/retry.md': '# Retry', '.atelier/specs/backoff.md': '# Backoff' })
+  const path = '/proj/.atelier/worktrees/retry'
+  const old = {
+    id: 'retry-old',
+    specPath: '.atelier/specs/retry.md',
+    startedAt: 0,
+    phase: 'running',
+    stage: 'build',
+    stages: DEFAULT_CONFIG.stages.slice(0, 2),
+    passes: [{ id: 1, stage: 'build', state: 'starting', verdict: null, startedAt: 0, endedAt: null, from: '', sent: '', report: '', fix: '', decide: '', answer: '', outcome: '' }],
+    returns: {},
+    granted: {},
+    returning: [],
+    tasks: [],
+    workers: [],
+    questions: [{ id: 'q1', text: 'Which delay?', askedAt: 0, answer: 'One second.', about: 'escalate', pass: 1 }],
+    log: [{ at: 0, text: 'run started on the spec alone' }],
+    tests: null,
+    base: null,
+    layer: 'retry',
+    cwd: path,
+    branch: 'atelier/retry',
+  }
+
+  stored(on, old)
+  engine.setRepo()
+  await $.session.start(SESSION)
+  await $.command.run(command('on'))
+  await engine.settle()
+
+  // It goes on where it was, in its worktree.
+  expect(engine.agent('build orchestrator')?.cwd).toBe(path)
+  expect(String((await $.tool.call(call('status'))).result).includes('1 run under way, 3 at most at once (max_runs):\nRun retry-old (.atelier/specs/retry.md), in layer retry on the branch atelier/retry: at build')).toBe(true)
+
+  // A new run starts beside it, and its first question follows the ones the old run holds.
+  await $.tool.run(starting(TASKS))
+  await engine.settle()
+  expect(runsOf(engine).map(run => [run.id === 'retry-old', run.phase])).toEqual([[true, 'running'], [false, 'running']])
+
+  const [, next] = engine.agents('atelier:orchestrator-build')
+
+  const asked = $.tool.call(call('escalate', { question: 'How many tries?' }, next?.agentId))
+
+  await engine.settle(1)
+  expect(engine.prompts.at(-1)?.includes('has a question (q2)')).toBe(true)
+  expect((await $.tool.call(call('answer', { question_id: 'q2', answer: 'Three.' }))).result).toBe('Sent to the orchestrator, which goes on.')
+  expect(String((await asked).result)).toBe('Answer to q2: Three.')
+})
+
+test('a run\'s agents have their file asks answered inside their own run\'s worktree, and nothing else', async ($, on) => {
+  const engine = world(on, {
+    '.atelier/atelier.yml': 'stages: [design, build]\nworktree: { dir: ../trees }\nteams: { testers: { permission_mode: default } }',
+    '.atelier/specs/retry.md': '# Retry',
+    '.atelier/specs/backoff.md': '# Backoff',
+  })
+
+  // What the session's own rules answer beneath atelier: here, the person is asked.
+  on('classic.PermissionRequest', () => ({ decision: { behavior: 'deny' as const, message: 'the person is asked' } }))
+  engine.setRepo()
+  await $.session.start(SESSION)
+  await $.command.run(command('on'))
+
+  for (const spec of ['retry', 'backoff']) {
+    await $.tool.run({ tool: 'mcp__atelier__start', spec_path: '.atelier/specs/' + spec + '.md', tasks: TASKS } as never)
+    await engine.settle()
+  }
+
+  // Worktrees outside the project's folder.
+  expect([inLayer(engine, 'retry').cwd, inLayer(engine, 'backoff').cwd]).toEqual(['/trees/retry', '/trees/backoff'])
+
+  const [o1, o2] = engine.agents('atelier:orchestrator-build')
+  const dispatched = $.tool.call(call('dispatch', {}, o1?.agentId))
+
+  await engine.settle(2)
+
+  const workers = inLayer(engine, 'retry').workers
+  const impl = workers.find(worker => worker.team === 'implementers')?.id
+  const tester = workers.find(worker => worker.team === 'testers')?.id
+  const ask = async (agentId: string | undefined, tool: string, input: Record<string, unknown>, cwd = '/trees/retry', mode = 'acceptEdits') =>
+    (await $.classic.PermissionRequest({ tool_name: tool, tool_input: input, ...(agentId === undefined ? {} : { agent_id: agentId }), cwd, permission_mode: mode })).decision
+  const allowed = (tree: string) => ({ behavior: 'allow', updatedPermissions: [{ type: 'addDirectories', directories: [tree], destination: 'session' }] })
+  const asked = { behavior: 'deny', message: 'the person is asked' }
+
+  // Reading is open: in the run's worktree, by any of its agents, a relative path from the agent's folder.
+  expect(await ask(impl, 'Read', { file_path: 'src/retry.ts' })).toEqual(allowed('/trees/retry'))
+  expect(await ask(tester, 'Read', { file_path: '/trees/retry/src/retry.ts' })).toEqual(allowed('/trees/retry'))
+  expect(await ask(impl, 'Glob', { pattern: '**/*.ts' })).toEqual(allowed('/trees/retry'))
+  expect(await ask(impl, 'Grep', { pattern: 'retry', path: '/trees/retry/src' })).toEqual(allowed('/trees/retry'))
+  expect(await ask(o2?.agentId, 'Read', { file_path: '/trees/backoff/src/backoff.ts' }, '/trees/backoff')).toEqual(allowed('/trees/backoff'))
+
+  // Writing: where the team writes and accepts edits without asking.
+  expect(await ask(impl, 'Write', { file_path: '/trees/retry/src/retry.ts', content: 'x' })).toEqual(allowed('/trees/retry'))
+  expect(await ask(impl, 'Edit', { file_path: 'src/retry.ts', old_string: 'a', new_string: 'b' })).toEqual(allowed('/trees/retry'))
+
+  // Everything else is the session's rules' to answer.
+  expect(await ask(tester, 'Write', { file_path: '/trees/retry/tests/retry.test.ts', content: 'x' })).toEqual(asked)
+  expect(await ask(impl, 'Write', { file_path: '/trees/retry/src/retry.ts', content: 'x' }, '/trees/retry', 'default')).toEqual(asked)
+  expect(await ask(o2?.agentId, 'Write', { file_path: '/trees/backoff/notes.md', content: 'x' }, '/trees/backoff')).toEqual(asked)
+  expect(await ask(impl, 'Read', { file_path: '/proj/src/retry.ts' })).toEqual(asked)
+  expect(await ask(impl, 'Read', { file_path: '../backoff/src/backoff.ts' })).toEqual(asked)
+  expect(await ask(impl, 'Write', { file_path: '/trees/backoff/src/backoff.ts', content: 'x' })).toEqual(asked)
+  expect(await ask(impl, 'Glob', { pattern: '/etc/*' })).toEqual(asked)
+  expect(await ask('a99', 'Read', { file_path: '/trees/retry/src/retry.ts' })).toEqual(asked)
+  expect(await ask(undefined, 'Read', { file_path: '/trees/retry/src/retry.ts' })).toEqual(asked)
+  expect(await ask(impl, 'Bash', { command: 'ls' })).toEqual(asked)
+
+  for (const worker of inLayer(engine, 'retry').workers.filter(item => item.team !== 'orchestrator')) {
+    await $.agent.report(report(worker.id, 'atelier:' + worker.team, 'done'))
+  }
+
+  await dispatched
+})
+
 const editorServer = (on: On, says: string) => {
   const started: { argv: readonly string[]; input: string }[] = []
 

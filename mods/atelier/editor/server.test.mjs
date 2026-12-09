@@ -284,3 +284,45 @@ test('the page is served from editor/ and nothing else is', async () => {
   // A static file is no way around the Host check either.
   assert.equal((await ask('GET', '/', { host: 'attacker.example' })).status, 403)
 })
+
+test('the worktree keys are shown as the file sets them, and saved so that they read back', async () => {
+  const state = (await ask('GET', '/api/state')).json
+
+  // What the editor shows of them where nothing sets them: the defaults.
+  assert.deepEqual(state.defaults.worktree, DEFAULT_CONFIG.worktree)
+  assert.deepEqual(state.configs.find(entry => entry.id === 'global:mine').effective.worktree, DEFAULT_CONFIG.worktree)
+
+  const worktree = {
+    enabled: false,
+    dir: '../trees',
+    branch: 'feature/{name}',
+    create: 'wt switch --create "$ATELIER_BRANCH" --base "$ATELIER_BASE" --no-cd --yes',
+    setup: 'npm ci',
+    teardown: 'rm -rf node_modules',
+    timeout_seconds: 300,
+  }
+  const saved = await ask('PUT', '/api/config', { body: { id: 'global:trees', raw: { worktree } } })
+
+  assert.equal(saved.status, 200)
+  assert.deepEqual(saved.json.problems ?? [], [])
+  assert.deepEqual(saved.json.effective.worktree, { enabled: false, dir: '../trees', branch: 'feature/{name}', create: worktree.create, setup: 'npm ci', teardown: 'rm -rf node_modules', timeoutSeconds: 300 })
+
+  const written = await readFile(join(globals, 'trees.yml'), 'utf8')
+
+  assert.deepEqual(parseConfig(written, base).config.worktree, saved.json.effective.worktree)
+  assert.deepEqual((await ask('GET', '/api/state')).json.configs.find(entry => entry.id === 'global:trees').raw, { worktree })
+})
+
+test('max_runs is shown as the file sets it, and saved so that it reads back', async () => {
+  const state = (await ask('GET', '/api/state')).json
+
+  assert.equal(state.defaults.maxRuns, 3)
+  assert.equal(state.configs.find(entry => entry.id === 'global:mine').effective.maxRuns, 3)
+
+  const saved = await ask('PUT', '/api/config', { body: { id: 'global:runs', raw: { max_runs: 5 } } })
+
+  assert.equal(saved.status, 200)
+  assert.deepEqual(saved.json.problems ?? [], [])
+  assert.equal(saved.json.effective.maxRuns, 5)
+  assert.equal(parseConfig(await readFile(join(globals, 'runs.yml'), 'utf8'), base).config.maxRuns, 5)
+})

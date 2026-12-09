@@ -36,11 +36,35 @@ export type Team = Solo & {
   claudeMd: boolean
 }
 
+/**
+ * Where a run works inside a git repository: a worktree of its own, on a
+ * branch of its own, one layer of the session's stack. The commands are the
+ * person's hooks, run through sh -c with the ATELIER_* variables.
+ */
+export type Worktree = {
+  /** false: a run works in the session's folder. */
+  enabled: boolean
+  /** Where atelier makes the worktrees when create is empty, from the project's root. */
+  dir: string
+  /** A layer's branch; {name} is the layer's name. */
+  branch: string
+  /** A command that makes the worktree in atelier's place, from the project's root; empty: git worktree add. */
+  create: string
+  /** A command run in a new worktree before the first stage. */
+  setup: string
+  /** A command run in a worktree before /atelier drop removes it. */
+  teardown: string
+  /** How long each of those commands, and git worktree add, may take. */
+  timeoutSeconds: number
+}
+
 export type Config = {
   /** The rounds of the built-in tests stage when its entry sets none: how many times it may send back to build. */
   maxRounds: number
   /** How long a stage waits for one agent's report. */
   agentTimeoutMinutes: number
+  /** How many runs may be under way at once in a session, each in a layer of its own. */
+  maxRuns: number
   boardRefreshSeconds: number
   test: {
     /** Run by the tests stage through sh -c from the project's root; empty: none is known. */
@@ -60,6 +84,7 @@ export type Config = {
    * built-in team whose stage is not in stages is kept, and not in force.
    */
   teams: Team[]
+  worktree: Worktree
 }
 
 // Every agent runs at medium effort: it works from a spec or a contract that
@@ -78,6 +103,17 @@ const WRITING_MODE = 'acceptEdits'
 const usualMode = (paths: readonly string[]): string => (paths.length > 0 ? WRITING_MODE : '')
 
 const BUILTIN_STAGES = ['design', 'build', 'tests', 'review']
+
+/** Each run in a worktree of its own under .atelier/worktrees, on atelier/<its layer's name>. */
+const WORKTREE: Worktree = {
+  enabled: true,
+  dir: '.atelier/worktrees',
+  branch: 'atelier/{name}',
+  create: '',
+  setup: '',
+  teardown: '',
+  timeoutSeconds: 600,
+}
 
 /**
  * One of the four stages the mod ships, as a name alone gives it, in a
@@ -114,6 +150,7 @@ const defaultStages = (maxRounds: number, orchestrator: Solo): StageDef[] =>
 export const DEFAULT_CONFIG: Config = {
   maxRounds: 3,
   agentTimeoutMinutes: 60,
+  maxRuns: 3,
   boardRefreshSeconds: 3,
   test: { command: '', timeoutSeconds: 600 },
   leadPrompt: '',
@@ -174,6 +211,7 @@ export const DEFAULT_CONFIG: Config = {
       ],
     },
   ],
+  worktree: { ...WORKTREE },
 }
 
 /** The agent type of a team: atelier:<this>. The built-in teams read in the singular. */
@@ -248,6 +286,7 @@ const HANDED_DOWN = ['model', 'effort', 'permission_mode', 'min', 'max', 'tools'
 const TEAM_KEYS = [...SOLO_KEYS, 'stage', 'extends', 'description', 'min', 'max', 'paths', 'test', 'angles', 'tools', 'disallowed_tools', 'claude_md']
 const TAKEN = ['lead', 'orchestrator', 'critic', 'implementer', 'tester', 'reviewer']
 const MOST_AGENTS = 8
+const WORKTREE_KEYS = ['enabled', 'dir', 'branch', 'create', 'setup', 'teardown', 'timeout_seconds']
 const NO_TASK_COMMAND = ' is no longer used: the tests stage runs the whole suite'
 
 type Fields = Record<string, unknown>
@@ -455,7 +494,7 @@ export const parseConfig = (text: string, base: Config = DEFAULT_CONFIG): { conf
   }
 
   for (const name of Object.keys(root)) {
-    if (!['max_rounds', 'agent_timeout_minutes', 'test', 'board', 'lead', 'orchestrator', 'stages', 'teams'].includes(name)) {
+    if (!['max_rounds', 'agent_timeout_minutes', 'max_runs', 'test', 'board', 'lead', 'orchestrator', 'stages', 'teams', 'worktree'].includes(name)) {
       problems.push(name + ' is not a key atelier knows')
     }
   }
@@ -774,6 +813,18 @@ export const parseConfig = (text: string, base: Config = DEFAULT_CONFIG): { conf
   const test = fieldsAt(root, 'test', 'test', ['command', 'task_command', 'timeout_seconds'])
   const board = fieldsAt(root, 'board', 'board', ['refresh_seconds'])
   const lead = fieldsAt(root, 'lead', 'lead', ['prompt', 'artifact'])
+  const tree = fieldsAt(root, 'worktree', 'worktree', WORKTREE_KEYS)
+  const treeDir = textAt(tree, 'dir', 'worktree', base.worktree.dir)
+  const treeBranch = textAt(tree, 'branch', 'worktree', base.worktree.branch)
+
+  if (treeDir === '') {
+    problems.push('worktree.dir must name a folder')
+  }
+
+  // Each layer has a branch of its own: one name for all would be taken by the first.
+  if (!treeBranch.includes('{name}')) {
+    problems.push('worktree.branch must hold {name}, the layer\'s name: each layer has a branch of its own')
+  }
 
   if (typeof test.task_command === 'string' && test.task_command.trim() !== '') {
     problems.push('test.task_command' + NO_TASK_COMMAND)
@@ -840,6 +891,7 @@ export const parseConfig = (text: string, base: Config = DEFAULT_CONFIG): { conf
   const config: Config = {
     maxRounds,
     agentTimeoutMinutes: numberAt(root, 'agent_timeout_minutes', 'the file', base.agentTimeoutMinutes, 1, 720),
+    maxRuns: numberAt(root, 'max_runs', 'the file', base.maxRuns, 1, 8),
     boardRefreshSeconds: numberAt(board, 'refresh_seconds', 'board', base.boardRefreshSeconds, 1, 600),
     test: {
       command: textAt(test, 'command', 'test', base.test.command),
@@ -851,6 +903,16 @@ export const parseConfig = (text: string, base: Config = DEFAULT_CONFIG): { conf
     orchestrator,
     stages,
     teams,
+    worktree: {
+      enabled: boolAt(tree, 'enabled', 'worktree', base.worktree.enabled),
+      dir: treeDir === '' ? base.worktree.dir : treeDir,
+      branch: treeBranch.includes('{name}') ? treeBranch : base.worktree.branch,
+      create: textAt(tree, 'create', 'worktree', base.worktree.create),
+      setup: textAt(tree, 'setup', 'worktree', base.worktree.setup),
+      teardown: textAt(tree, 'teardown', 'worktree', base.worktree.teardown),
+      // $.process.run waits ten minutes at most.
+      timeoutSeconds: numberAt(tree, 'timeout_seconds', 'worktree', base.worktree.timeoutSeconds, 1, 600),
+    },
   }
 
   // A built-in team's keys are read once for each team they are handed down to.
@@ -912,7 +974,11 @@ export const template = (toolchains: readonly Toolchain[] = []): string => {
     '  timeout_seconds: 600   # ten minutes at most',
     '',
     '# How long a stage waits for one agent\'s report.',
-    'agent_timeout_minutes: 60',
+    'agent_timeout_minutes: ' + DEFAULT_CONFIG.agentTimeoutMinutes,
+    '',
+    '# How many runs may be under way at once in this session, 1 to 8: each works',
+    '# in a layer of its own. A run in the session\'s folder, outside git, goes alone.',
+    'max_runs: ' + DEFAULT_CONFIG.maxRuns,
     '',
     'board:',
     '  refresh_seconds: 3',
@@ -921,6 +987,24 @@ export const template = (toolchains: readonly Toolchain[] = []): string => {
     'lead:',
     '  prompt: ""             # added to its brief',
     '  artifact: false        # true: the lead opens an artifact for each design, to work on it with you',
+    '',
+    '# Inside a git repository each run works in a git worktree of its own, on a',
+    '# branch of its own: one layer of the session\'s stack, stacked on the layer',
+    '# made before it. Outside a git repository, or with enabled: false, a run',
+    '# works in the session\'s folder.',
+    'worktree:',
+    '  enabled: ' + DEFAULT_CONFIG.worktree.enabled,
+    '  dir: ' + DEFAULT_CONFIG.worktree.dir + '    # where atelier makes them, from the project\'s root',
+    '  branch: ' + JSON.stringify(DEFAULT_CONFIG.worktree.branch) + '   # each layer\'s branch; {name} is the layer\'s name',
+    '  create: ""                 # a command that makes the worktree in atelier\'s place',
+    '  setup: ""                  # run in a new worktree, before the first stage',
+    '  teardown: ""               # run in a worktree before /atelier drop removes it',
+    '  timeout_seconds: ' + DEFAULT_CONFIG.worktree.timeoutSeconds + '       # for each of those commands; ten minutes at most',
+    '  # They run through sh -c and are given ATELIER_LAYER, ATELIER_BRANCH, ATELIER_BASE',
+    '  # (the ref the layer starts from), ATELIER_WORKTREE, ATELIER_RUN and ATELIER_ROOT.',
+    '  # create runs from the project\'s root, and atelier finds the worktree it made',
+    '  # by its branch. With Worktrunk:',
+    '  # create: wt switch --create "$ATELIER_BRANCH" --base "$ATELIER_BASE" --no-cd --yes',
     '',
     '# What every stage\'s orchestrator has, unless the stage sets its own.',
     'orchestrator:',
@@ -1052,6 +1136,11 @@ export const GLOBAL_TEMPLATE = [
   '#   model: opus          # an alias or a full id; "" is the session\'s subagent default',
   '#   effort: medium       # low, medium, high, xhigh, max',
   '',
+  '# worktree:',
+  '#   # Worktrunk makes each run\'s worktree, and setup prepares it:',
+  '#   create: wt switch --create "$ATELIER_BRANCH" --base "$ATELIER_BASE" --no-cd --yes',
+  '#   setup: npm ci',
+  '',
   'teams:',
   '  # What is said of testers is said of each toolchain\'s tester team too.',
   '  # implementers:',
@@ -1130,7 +1219,8 @@ const stageLines = (stage: StageDef, before: readonly StageDef[], config: Config
 /**
  * What a config sets apart from the defaults, of what is the person's rather
  * than the project's: who runs each team and how many, the rounds and the
- * timeouts, whether the lead opens an artifact, the stages. As a file to keep outside any project; null when nothing differs.
+ * timeouts, whether the lead opens an artifact, the stages, how worktrees are
+ * made (their hooks included). As a file to keep outside any project; null when nothing differs.
  * Paths, test commands, prompts and the teams of a project's own are left
  * out: a file that held them would carry one project into every other. The
  * stages are the exception: a list is written whole, each stage with every
@@ -1149,6 +1239,7 @@ export const portable = (config: Config): string | null => {
     [
       ['max_rounds', config.maxRounds, DEFAULT_CONFIG.maxRounds],
       ['agent_timeout_minutes', config.agentTimeoutMinutes, DEFAULT_CONFIG.agentTimeoutMinutes],
+      ['max_runs', config.maxRuns, DEFAULT_CONFIG.maxRuns],
     ],
     '',
   )
@@ -1156,6 +1247,15 @@ export const portable = (config: Config): string | null => {
   const refresh = differing([['refresh_seconds', config.boardRefreshSeconds, DEFAULT_CONFIG.boardRefreshSeconds]], '  ')
   const lead = config.leadArtifact === DEFAULT_CONFIG.leadArtifact ? [] : ['  artifact: ' + config.leadArtifact]
   const orchestrator = differing(solo(config.orchestrator, DEFAULT_CONFIG.orchestrator), '  ')
+  // How the person's worktrees are made, their hooks included: theirs, whatever the project.
+  const usualTree = DEFAULT_CONFIG.worktree
+  const tree = [
+    ...(config.worktree.enabled === usualTree.enabled ? [] : ['  enabled: ' + config.worktree.enabled]),
+    ...(['dir', 'branch', 'create', 'setup', 'teardown'] as const)
+      .filter(key => config.worktree[key] !== usualTree[key])
+      .map(key => '  ' + key + ': ' + JSON.stringify(config.worktree[key])),
+    ...differing([['timeout_seconds', config.worktree.timeoutSeconds, usualTree.timeoutSeconds]], '  '),
+  ]
   // The whole list, once it differs: a pipeline is not laid over another stage by stage.
   const stages =
     JSON.stringify(config.stages) === JSON.stringify(defaultStages(config.maxRounds, config.orchestrator))
@@ -1177,6 +1277,7 @@ export const portable = (config: Config): string | null => {
     ...(refresh.length === 0 ? [] : ['board:', ...refresh]),
     ...(lead.length === 0 ? [] : ['lead:', ...lead]),
     ...(orchestrator.length === 0 ? [] : ['orchestrator:', ...orchestrator]),
+    ...(tree.length === 0 ? [] : ['worktree:', ...tree]),
     ...(stages.length === 0
       ? []
       : [
@@ -1196,9 +1297,9 @@ export const portable = (config: Config): string | null => {
         '# It applies to a project that has no .atelier/atelier.yml, laid over what',
         '# atelier reads off that project. It holds what a project\'s file set apart',
         '# from the defaults, of what is yours: models, efforts, how many agents,',
-        '# permission modes, rounds and timeouts, the stages. Every other key of',
-        '# .atelier/atelier.yml can be set here too; a key left out is left as the',
-        '# project has it.',
+        '# permission modes, rounds and timeouts, the stages, how worktrees are made.',
+        '# Every other key of .atelier/atelier.yml can be set here too; a key left',
+        '# out is left as the project has it.',
         '',
         ...body,
         '',

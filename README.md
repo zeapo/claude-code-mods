@@ -187,7 +187,7 @@ brings the lead what each stage found. The code is in [`mods/atelier`](mods/atel
 
 1. `/atelier on` makes the main loop the design lead for the session. It
    is given its brief once, and each of your messages then carries one line
-   saying where things stand. Without the command the session is an ordinary
+   saying where things stand, a line for each run under way. Without the command the session is an ordinary
    one, and effort-router acts as usual.
 2. **Design.** The lead works the design out with you and writes it to
    `.atelier/specs/<slug>.md`, with the other artifacts of the design beside it in
@@ -204,7 +204,13 @@ brings the lead what each stage found. The code is in [`mods/atelier`](mods/atel
    is one card of the board.
 4. **Run.** The lead calls `start` with the spec, and the tasks where a
    stage hands them out; you are asked to allow it, as for any tool that
-   writes. The run goes through the stages after `design` in their order,
+   writes. Inside a git repository the run works in a git worktree of its
+   own, on a branch of its own, while you and the lead stay in your folder
+   (see [Worktrees and the stack](#worktrees-and-the-stack)). Several runs may
+   be under way at once, one per layer, up to `max_runs` (3 by default): the
+   lead starts another while one goes on when you ask for it. A run outside
+   git works in your folder, and goes alone. The run goes
+   through the stages after `design` in their order,
    the mod moving it from one to the next: the lead does not drive it. Each
    time a stage works it is given the spec and the reports of the stages
    before it, and ends with a report and a verdict. Who works in a stage
@@ -231,8 +237,11 @@ brings the lead what each stage found. The code is in [`mods/atelier`](mods/atel
    message, while the orchestrator waits; a stage whose returns are used, or
    that keeps what takes a decision until it is taken (`decisions: now`),
    asks the same way while the run waits. The lead answers from the spec or
-   asks you. You stay free to talk to the lead the whole time.
-7. **End.** When the run is done, or stops, one message reaches the lead:
+   asks you. You stay free to talk to the lead the whole time. A question's
+   id (`q1`, `q2`, ...) is the session's, whatever the run, and its
+   message names the run and its layer.
+7. **End.** When a run is done, or stops, one message reaches the lead, naming
+   the run and its layer:
    each stage's report in short, what it sent back and how many times, what
    is still to fix, and what was kept for your decision. The reviewers sort
    what they find under two headings, and the mod reads their reports by
@@ -245,7 +254,8 @@ brings the lead what each stage found. The code is in [`mods/atelier`](mods/atel
      and neither.
 
    The lead goes through it with you. A fix that takes a decision is a new
-   run on the tasks concerned.
+   run on the tasks concerned. A run that is done in a worktree has its work
+   committed on its branch first, and the message says where.
 
 The teams are kept apart by hooks, not by their prompts alone:
 
@@ -256,6 +266,8 @@ The teams are kept apart by hooks, not by their prompts alone:
   team finds wrong in another's file goes in its report. A team with no
   `paths` reads, and writes nothing.
 - No agent of a run writes `.atelier/runs/`.
+- An agent of a run in a worktree writes in that worktree alone: its own
+  run's, whatever other runs are under way.
 
 Reading is open: every agent can read every file of the project. The teams
 are kept apart by what they can say to each other, not by what they can see.
@@ -277,7 +289,7 @@ no other stage: the mod moves the run on once it has reported.
 | --- | --- |
 | `/atelier on` | The main loop becomes the design lead for this session. It answers with the config in force and the test command, as `init`, `use` and `reload` do; `/atelier status` has the rest |
 | `/atelier off` | Back to an ordinary session; a run under way goes on |
-| `/atelier`, `/atelier status` | The subject, the teams, the stage the run is at, each task, the agents running, the questions waiting |
+| `/atelier`, `/atelier status` | The subject, the teams, the stack, then each run under way: the stage it is at, each task, the agents running, the questions waiting; then the last run that ended, in short |
 | `/atelier board` | Opens the board in the browser |
 | `/atelier focus [#ref] [title]` | Sets the subject the band shows; alone, clears it |
 | `/atelier init` | Writes `.atelier/atelier.yml` from the toolchains found in the project, and `.atelier/.gitignore`. An existing file is left alone; `/atelier init force` writes it again |
@@ -285,7 +297,8 @@ no other stage: the mod moves the run on once it has reported.
 | `/atelier use [name]` | Alone, lists your global configs and the one this repository uses. With a name, chooses it for the repository, in every worktree that has no file of its own; `use default` goes back |
 | `/atelier save [name]` | Keeps as the global config `<name>` what the project's `.atelier/atelier.yml` sets of your own (models, efforts, agent counts), and uses it for this repository; with no project file, or nothing of the kind in it, writes a starter. Alone, writes `default`. `save <name> force` writes over an existing one |
 | `/atelier reload` | Reads the config again |
-| `/atelier stop` | Stops the run, and its last message reaches the lead: an orchestrator at work is told at its next tool call; an agent mid-task finishes its turn |
+| `/atelier stop [run\|layer\|all]` | Stops the run under way, and its last message reaches the lead: an orchestrator at work is told at its next tool call; an agent mid-task finishes its turn. With several under way, `stop <run id or layer>` stops one and `stop all` stops them all, each with its last message; `stop` alone lists them |
+| `/atelier drop <layer> [force]` | Removes a layer's worktree after its `teardown`, keeps its branch, and takes the layer out of the stack. Refused while one of the runs under way works in it, while a layer is stacked on it, and, without `force`, while its worktree has uncommitted changes or its `teardown` fails |
 
 ### What it shows
 
@@ -294,8 +307,17 @@ and on what, then where the work stands, along the config's stages, with a
 return under way.
 
 ```
- ATELIER  design lead · #123 Retry policy for the HTTP client
+ ATELIER  design lead · #123 Retry policy for the HTTP client · ⎇ atelier/retry
 ✓ design ─ ● build ─ ○ tests ─ ○ review ─ ○ done   ↺ tests sent back to build, round 2 of 3   ▰▰▰▱▱▱▱▱▱▱ 2/7 green · 2 failing · 3 agents at work · 1 question for you
+```
+
+With several runs under way, each has a row of its own, led by its layer, up
+to three, then how many more:
+
+```
+ ATELIER  design lead · #123 Retry policy for the HTTP client
+retry  ✓ design ─ ● build ─ ○ tests ─ ○ review ─ ○ done   ▰▰▰▱▱▱▱▱▱▱ 2/7 green · 3 agents at work
+backoff  ✓ design ─ ✓ build ─ ● tests ─ ○ review ─ ○ done   ▰▰▰▰▰▱▱▱▱▱ 2/4 green · 1 question for you
 ```
 
 The subject is the lead's to keep true: it sets it as soon as it knows what
@@ -303,7 +325,10 @@ the session is about, with the issue, ticket or branch when there is one, and
 again when it changes. `/atelier focus` sets it by hand.
 
 `/atelier board` opens `.atelier/runs/board.html`, a page the mod rewrites at
-each change and that reloads by itself: the steps and a return under way, a
+each change and that reloads by itself. The stack is on top, then a block for
+each run, those under way first and open, then the last ones that ended
+(eight are kept), each a link away from the top of the page. A run's block
+has the steps and a return under way, a
 progress bar, one column per state (Backlog, In progress, Ready to test,
 Failing, Passing, Blocked) with a card per task showing each team's progress
 and how many rounds of feedback it took, then the questions, what the run
@@ -313,7 +338,8 @@ it, its report) and the activity log.
 
 **Changes** lists every file that differs from the working tree as it was
 when the run started, with the team that owns it, its tasks and its added and
-removed lines; a file opens on its diff. It is read again every ten seconds
+removed lines; a file opens on its diff. For a run in a worktree, it is that
+worktree that is read, each run's its own. It is read again every ten seconds
 while the run is under way and each time an agent reports. Files you had changed
 before the run are not in it, and what you change during the run is. The whole
 diff is in `.atelier/runs/<run>/changes.diff`.
@@ -355,7 +381,7 @@ tester teams from them (see [Detection](#detection)). `/atelier init` writes
 that same config to `.atelier/atelier.yml`, with every key and what it means,
 for you to change; from then on the file is what counts. The mod has no row
 in `/config`. The file and `.atelier/specs/` are meant to be committed;
-`.atelier/runs/` is kept out of git by a `.atelier/.gitignore` the mod writes. A key left out keeps its default, and a
+`.atelier/runs/` and `.atelier/worktrees/` are kept out of git by a `.atelier/.gitignore` the mod writes. A key left out keeps its default, and a
 key or value the mod cannot read is named by `/atelier status`.
 
 | Key | Default | Meaning |
@@ -364,10 +390,18 @@ key or value the mod cannot read is named by `/atelier status`.
 | `test.timeout_seconds` | `600` | How long a command stage waits for each command; ten minutes at most |
 | `max_rounds` | `3` | How many times the built-in `tests` may send the run back to `build`, where its entry in `stages` sets no `rounds` |
 | `agent_timeout_minutes` | `60` | How long a stage waits for one agent's report: an orchestrator's call on its agents, and a stage with no orchestrator, which gives the agent up past it |
+| `max_runs` | `3` | How many runs may be under way at once in a session, from 1 to 8, each in a layer of its own and one to a layer. A start past it is refused, naming the runs under way. A run in the session's folder (outside git, or with `worktree.enabled: false`) goes alone |
 | `board.refresh_seconds` | `3` | How often the board reloads |
 | `lead.prompt` | empty | Added to the design lead's brief. Its model and effort are the session's |
 | `lead.artifact` | `false` | `true`: the lead publishes each design as an artifact, a page you can open, comment on and share, when the session has a tool that publishes one, and keeps it up to date. The spec file stays what the teams are given |
 | `orchestrator` | | `model`, `effort`, `prompt`, `permission_mode`, `skills`, as for a team: what the orchestrator of every stage that has one starts from. `skills` is none by default |
+| `worktree.enabled` | `true` | Inside a git repository, each run works in a worktree of its own (see [Worktrees and the stack](#worktrees-and-the-stack)). `false`: in the session's folder |
+| `worktree.dir` | `.atelier/worktrees` | Where the mod makes the worktrees, from the project's root, one folder per layer |
+| `worktree.branch` | `atelier/{name}` | A layer's branch; `{name}`, the layer's name, must be in it |
+| `worktree.create` | empty | A command that makes the worktree in place of `git worktree add` |
+| `worktree.setup` | empty | A command run once in a new worktree |
+| `worktree.teardown` | empty | A command run in a worktree before `/atelier drop` removes it |
+| `worktree.timeout_seconds` | `600` | How long each of those commands, and `git worktree add`, may run; ten minutes at most |
 | `stages` | `design`, `build`, `tests`, `review` | The stages a run goes through, in order; see **Stages** below |
 | `teams.<name>` | | One team; see below |
 
@@ -386,7 +420,7 @@ the project has it.
   has it. `/atelier use default` goes back.
 - `/atelier save <name>` writes one from the project's own file: the models,
   efforts, agent counts, permission modes, rounds, timeouts,
-  `lead.artifact` and `stages` it sets apart from the defaults, for the
+  `lead.artifact`, `stages` and the `worktree` keys it sets apart from the defaults, for the
   orchestrator and the four built-in teams. The
   project's paths, test commands, prompts and teams of its own are left out,
   so the file fits any project; add them by hand if you want them everywhere.
@@ -520,6 +554,89 @@ your own needs a stage that is. A list this version cannot run (an empty one,
 `design` not first, a name twice, a stage that sends back to one after it) is
 named by `/atelier status`, and the stages stay as they were.
 
+### Worktrees and the stack
+
+Inside a git repository, each run works in a git worktree of its own, on a
+branch of its own, while you and the lead stay in the session's folder. A run
+is one layer of the session's stack: one branch and one worktree.
+
+- A new run makes a new layer on the layer made last, so a second run builds
+  on what the first one did. The first layer starts from the session's
+  branch, or its commit when no branch is checked out. The lead's `start`
+  takes `on` to stack the run on another layer, or `on: base` to start it
+  from the session's branch.
+- To fix a layer, the lead starts a run with `layer` set to its name: the run
+  works in that layer's worktree again, and no layer is made. A layer has one
+  run at a time: a start in a layer whose run is under way is refused.
+- Runs in different layers go at once, up to `max_runs`, each with its own
+  agents, commands, questions and last message. A run stacked on a layer
+  whose run is under way starts from that layer's last commit, without what
+  that run is making, and the lead is told.
+- A layer is named after the spec's file (`retry`, then `retry-2`), its
+  branch is `atelier/<name>` and its worktree `.atelier/worktrees/<name>`. A
+  session started in a subfolder of the repository has its runs work in the
+  same subfolder of their worktree.
+- Every agent of the run starts in the worktree, a command stage runs there,
+  and the board's Changes are read there. The spec, the run's records and the
+  board stay in your folder.
+- A worktree outside the project's folder (a `worktree.dir` such as
+  `../trees`, or where Worktrunk puts them) is no part of the session's
+  workspace, so each file call there asks, and a background agent has nobody
+  to answer. atelier answers the file asks of a run's agents inside their own
+  run's worktree: a read, and a write where the agent's team writes and its
+  `permission_mode` is `acceptEdits` or `bypassPermissions`. A shell
+  command is asked about as the session's rules say, and the write guard
+  still holds each team to its files.
+- A worktree starts from the last commit of what it is stacked on: what is
+  uncommitted in your folder, or in the layer below, is not in it. The lead is
+  told when that is the case.
+- When a run is done, the mod commits all of its work on the layer's branch,
+  under the spec's first heading. A `.atelier/runs/` in the worktree is left
+  out of that commit (`git add -A -- :/ ':(exclude).atelier/runs'`): a run's
+  records are kept in your folder and belong in no layer. The rest of
+  `.atelier/`, such as `atelier.yml` and the specs, is committed as any other
+  file. A run that stops commits nothing, and its
+  work stays in the worktree. So does the work of a commit that fails, and the
+  run's last message carries what git said.
+- The mod never pushes, opens a pull request or rebases. The lead does so when
+  you ask: a rebase is done in the layer's worktree, by the lead or by a run in
+  that layer. Nothing watches for conflicts between layers.
+- `/atelier status` lists the stack: each layer's branch, folder, what it is
+  stacked on, its last commit, a run under way in it, and whether its base has
+  moved, which needs a rebase. The band shows the branch of the run (with
+  several under way, each row its layer), and the board has the stack.
+
+Outside a git repository, or with `worktree.enabled: false`, a run works in
+the session's folder.
+
+The `worktree` keys take commands of your own, each run through `sh -c`:
+
+| Key | Runs | When it fails |
+| --- | --- | --- |
+| `create` | From the project's root, in place of `git worktree add -b <branch> <folder> <base>`. The mod then finds the worktree by its branch in `git worktree list` | The run does not start, and the lead is given the command's output |
+| `setup` | In the new worktree, once, as the layer is made: to install the dependencies, say | The run does not start and no layer is added. The worktree is left there for you to look at, and the lead is told where it is and how to remove it |
+| `teardown` | In the worktree, before `/atelier drop` removes it | The worktree is not removed, unless `force` |
+
+Each is given these variables; nothing is replaced in the command itself:
+
+| Variable | Value |
+| --- | --- |
+| `ATELIER_LAYER` | The layer's name |
+| `ATELIER_BRANCH` | Its branch |
+| `ATELIER_BASE` | What it starts from: the branch of the layer below, or the session's branch or commit |
+| `ATELIER_WORKTREE` | Its worktree. For `create`, the folder the mod would have used |
+| `ATELIER_RUN` | The run's id; for `teardown`, the last run of the layer |
+| `ATELIER_ROOT` | The session's folder |
+
+With Worktrunk (`wt`), which places the worktrees where its own config
+says and runs its own hooks:
+
+```yaml
+worktree:
+  create: wt switch --create "$ATELIER_BRANCH" --base "$ATELIER_BASE" --no-cd --yes
+  setup: npm ci
+```
+
 ### Detection
 
 The mod looks four folders deep for manifests, leaving out what is fetched or
@@ -569,7 +686,25 @@ What the mod read is a starting point: a project laid out otherwise sets its
   runs again from the start, and its first result is dropped; an agent the mod
   was about to start, and had not recorded, is started again. A run an earlier
   version of the mod left under way is marked stopped as the mod loads.
-- One run at a time in a session.
+- The command stages of two runs may run at the same time, each in its own
+  worktree. What they share outside it (a port, a database, a cache) is the
+  project's to keep apart.
+- With a team in `permission_mode: default` (or `plan`, `dontAsk`,
+  `auto`), the write asks of its background agents in a worktree outside the
+  project reach you, or the session's rules, as they do elsewhere: atelier
+  answers a read for any agent of a run, and a write only for a team that
+  accepts edits.
+- Each agent of a run is started in its worktree. Where Claude Code refuses to
+  start an agent in that folder (a permission rule, a folder it does not
+  allow), the agent fails to start as any agent can, and the run goes on from
+  there as it would. `worktree.enabled: false` keeps the runs in your folder.
+- The commit at the end of a run is made with the repository's git hooks off:
+  a `pre-commit` or `commit-msg` hook does not run on it.
+- The write guard holds the agents of a run to its worktree through the file
+  tools; a shell command is not judged.
+- With the default `worktree.dir`, the worktrees are under your folder. A tool
+  that walks it without reading `.gitignore` sees them; `worktree.dir` can
+  place them elsewhere, as `../myapp-worktrees`.
 - The board's Changes need a git repository: elsewhere the section is left
   out. An untracked file over 1 MB is not in it, nor is a file git ignores.
 - A tool of the orchestrator's that waits on agents does so beside a `sleep`

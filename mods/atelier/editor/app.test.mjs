@@ -5,7 +5,7 @@ import test from 'node:test'
 import assert from 'node:assert/strict'
 import * as A from './app.js'
 import { DEFAULT_CONFIG, parseConfig } from '../hooks/config.ts'
-import { dump } from '../hooks/vendor/js-yaml.mjs'
+import { dump, load } from '../hooks/vendor/js-yaml.mjs'
 
 test('get/set/has', () => {
   const raw = { a: 1 }
@@ -555,6 +555,28 @@ test('orchestrators: skills as the page writes them, at the top and on a stage, 
   assert.equal(A.stageOrchSet(raw, 'build', 'skills'), false)
   assert.equal(A.hasIn(raw, ['stages']), false)
   raw = A.unsetIn(raw, ['orchestrator', 'skills'])
+  assert.deepEqual(parseConfig(yamlOf(raw), DEFAULT_CONFIG).config, DEFAULT_CONFIG)
+})
+
+test('worktrees: each key as the lead\'s Settings write it, read back by atelier, and the defaults again once unset', () => {
+  assert.deepEqual(A.WORKTREE_FIELDS.map((w) => w.key), ['enabled', 'dir', 'branch', 'create', 'setup', 'teardown', 'timeout_seconds'])
+  // each field reads the effective value atelier holds under its key
+  for (const w of A.WORKTREE_FIELDS) assert.notEqual(DEFAULT_CONFIG.worktree[w.field], undefined, w.key)
+  const sample = { enabled: false, dir: '../trees', branch: 'wip/{name}', create: 'wt switch --create "$ATELIER_BRANCH" --base "$ATELIER_BASE" --no-cd --yes', setup: 'npm ci && cp ../.env .', teardown: 'make clean', timeout_seconds: 90 }
+  let raw = {}
+  for (const w of A.WORKTREE_FIELDS) raw = A.setIn(raw, ['worktree', w.key], sample[w.key])
+  const { config, problems } = parseConfig(yamlOf(raw), DEFAULT_CONFIG)
+  assert.deepEqual(problems, [], yamlOf(raw))
+  for (const w of A.WORKTREE_FIELDS) assert.equal(config.worktree[w.field], sample[w.key], w.key)
+  // what the page shows is what it wrote, and the YAML gives it back whole
+  assert.deepEqual(load(yamlOf(raw)), raw)
+  // a wrong kind is a problem, and the default stays
+  const wrong = parseConfig(yamlOf({ worktree: { enabled: 'yes', timeout_seconds: 0 } }), DEFAULT_CONFIG)
+  assert.ok(wrong.problems.length >= 2, wrong.problems.join('; '))
+  assert.equal(wrong.config.worktree.enabled, true)
+  // unset key by key, the section goes, and atelier reads the defaults
+  for (const w of A.WORKTREE_FIELDS) raw = A.unsetIn(raw, ['worktree', w.key])
+  assert.deepEqual(raw, {})
   assert.deepEqual(parseConfig(yamlOf(raw), DEFAULT_CONFIG).config, DEFAULT_CONFIG)
 })
 

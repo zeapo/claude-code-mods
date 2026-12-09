@@ -41,6 +41,16 @@ const icon = (name, size = 18) => html`<svg width=${size} height=${size} viewBox
 export const EFFORTS = ['low', 'medium', 'high', 'xhigh', 'max']
 export const MODES = ['default', 'acceptEdits', 'plan', 'auto', 'dontAsk', 'bypassPermissions']
 export const MODELS = ['haiku', 'sonnet', 'opus', 'fable']
+// the worktree keys the lead's Settings show: the YAML key, its label, its kind, the Config field atelier reads it into, and a hint
+export const WORKTREE_FIELDS = [
+  { key: 'enabled', label: 'Each run in a worktree of its own', kind: 'switch', field: 'enabled', hint: 'Inside a git repository, a run works in a git worktree on a branch of its own: a layer of the session’s stack. Off, or outside git: in the session’s folder.' },
+  { key: 'dir', label: 'Worktrees folder', kind: 'text', field: 'dir', hint: 'Where atelier makes the worktrees, from the project’s root: one folder per layer.' },
+  { key: 'branch', label: 'Branch of a layer', kind: 'text', field: 'branch', hint: '{name} is the layer’s name, made from the spec’s file name.' },
+  { key: 'create', label: 'Command that makes a worktree', kind: 'text', field: 'create', placeholder: 'git worktree add', hint: 'Run from the project’s root in place of git worktree add; atelier finds the worktree by its branch.' },
+  { key: 'setup', label: 'Setup of a new worktree', kind: 'text', field: 'setup', placeholder: 'npm ci', hint: 'Run once in a new worktree. When it fails, the run does not start.' },
+  { key: 'teardown', label: 'Teardown, before a drop', kind: 'text', field: 'teardown', placeholder: 'nothing', hint: 'Run in the worktree before /atelier drop removes it.' },
+  { key: 'timeout_seconds', label: 'Wait for a worktree command, seconds', kind: 'number', field: 'timeoutSeconds', lo: 1, hi: 600, hint: 'How long each of the commands above may run, git worktree add included.' },
+]
 /** The names atelier's own agents go by: no team takes them. */
 export const TAKEN = ['lead', 'orchestrator', 'critic', 'implementer', 'tester', 'reviewer']
 export const TEAM_NAME = /^[a-z][a-z0-9_-]{0,39}$/
@@ -2271,8 +2281,24 @@ class App extends Component {
           <span class="hint">The lead opens a shared page with the spec, its diagrams and the open questions, for the two of you to comment on and work in.</span>
         </div>
         ${numField('agent-wait', 'Wait for an agent’s report, minutes', F(['agent_timeout_minutes'], eff.agentTimeoutMinutes), 1, 720, 'How long a stage waits for one agent’s report.')}
+        ${numField('max-runs', 'Runs at once', F(['max_runs'], eff.maxRuns), 1, 8, 'How many runs may be under way at once in a session, each in a layer of its own. A run outside git goes alone.')}
         ${numField('board-refresh', 'Board refresh, seconds', F(['board', 'refresh_seconds'], eff.boardRefreshSeconds), 1, 600, 'How often the board of a run reads its state again.')}
         <div class="hint full">The lead is your own session: its model and effort are the session’s. What every stage’s orchestrator has is under Orchestrators, by default.</div>
+        <div class="eyebrow full">Worktrees</div>
+        ${WORKTREE_FIELDS.map((w) => {
+          const f = F(['worktree', w.key], (eff.worktree || {})[w.field])
+          if (w.kind === 'number') return numField('wt-' + w.key, w.label, f, w.lo, w.hi, w.hint)
+          if (w.kind === 'text') return textField('wt-' + w.key, w.label, f, { mono: true, placeholder: w.placeholder, hint: w.hint })
+          const isOn = f.value !== false
+          return html`<div class="lbl wide">
+            <span class="lblrow"><span>Worktrees</span>${markOf(f, 'the worktrees switch')}</span>
+            <button type="button" role="switch" class="switch" aria-checked=${String(isOn)} onClick=${() => f.write(!isOn)}>
+              <span aria-hidden="true" class="knob"></span><span>${w.label}</span>
+            </button>
+            <span class="hint">${w.hint}</span>
+          </div>`
+        })}
+        <div class="hint full">Each command runs through sh -c with ATELIER_LAYER, ATELIER_BRANCH, ATELIER_BASE, ATELIER_WORKTREE, ATELIER_RUN and ATELIER_ROOT set.</div>
       </div>`
     } else if (kind === 'lead' && tab === 'brief') {
       panel = html`<div class="pform">
