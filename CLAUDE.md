@@ -13,7 +13,7 @@ zeapo/claude-code-mods`.
 - Raise `version` in the mod's `plugin.json` with a change that installed
   copies should receive. Once that commit is pushed, tag the release with
   `claude plugin tag mods/<name> --push` (it creates `<name>--v<version>`).
-- Add a row for a new mod to the table in `README.md`, and a section of its
-  own.
+- Add a row for a new mod to the table in `README.md`, and give it a
+  `README.md` of its own in its folder.
 - Give a new mod an entry in `.claude-plugin/marketplace.json` (`source`
   `./mods/<name>`, the `description` of its `plugin.json`).
