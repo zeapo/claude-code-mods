@@ -1864,6 +1864,77 @@ test('the orchestrator sets how many agents a team gets, within its bounds', asy
   expect(String((await third).result).includes('implementers-3 (T1, T2, T3): completed')).toBe(true)
 })
 
+test('feedback that names one agent more than once wakes it once, and every wait ends with its one report', async ($, on) => {
+  const engine = world(on, { '.atelier/atelier.yml': 'test: { command: npm test }', '.atelier/specs/retry.md': '# Retry' })
+
+  await $.session.start(SESSION)
+  await $.command.run(command('on'))
+  await $.tool.run({ ...(START as object), tasks: [1, 2, 3].map(n => ({ id: 'T' + n, title: 'Task ' + n, contract: 'c' })) } as never)
+  await engine.settle()
+
+  const orch = engine.agent('build orchestrator')?.agentId ?? ''
+  const dispatched = $.tool.call(call('dispatch', { team: 'implementers' }, orch))
+
+  await engine.tick()
+
+  const builders = engine.agents('atelier:implementer')
+
+  expect(builders.map(named)).toEqual(['atelier implementers-1 on T1, T3', 'atelier implementers-2 on T2'])
+
+  for (const agent of builders) {
+    await $.agent.report(report(agent.agentId, 'atelier:implementer', 'code written'))
+  }
+
+  await dispatched
+
+  const impl1 = builders[0]?.agentId ?? ''
+  const sideOf = (id: string) => runOf(engine).tasks.find(task => task.id === id)?.sides.implementers
+  const roundsOf = (id: string) => runOf(engine).tasks.find(task => task.id === id)?.rounds
+  const feedbackLines = () => runOf(engine).log.map(entry => entry.text).filter(line => line.startsWith('feedback to'))
+
+  // Two items whose tasks the same agent holds: it is woken once, each message under its task, and reports once.
+  let sent = engine.messages.length
+  const fed = $.tool.call(
+    call('feedback', { items: [{ team: 'implementers', task_ids: ['T1'], message: 'T1 fails.' }, { team: 'implementers', task_ids: ['T3'], message: 'T3 fails.' }] }, orch),
+  )
+
+  await engine.settle(2)
+  expect(engine.messages.slice(sent)).toEqual([{ to: impl1, text: 'From the orchestrator:\n\nOn T1:\n\nT1 fails.\n\n---\n\nOn T3:\n\nT3 fails.\n\nFix it, then report again as before.' }])
+  expect([sideOf('T1'), sideOf('T3')]).toEqual(['working', 'working'])
+  await $.agent.report(report(impl1, 'atelier:implementer', 'fixed both'))
+  expect(String((await fed).result)).toBe('### implementers-1 (T1, T3): completed\nfixed both')
+  await engine.tick()
+  expect([sideOf('T1'), sideOf('T3'), roundsOf('T1'), roundsOf('T3')]).toEqual(['reported', 'reported', 1, 1])
+  expect(feedbackLines()).toEqual(['feedback to implementers-1 on T1, T3'])
+
+  // Two calls at once for the same agent: the second message reaches it at work, and both calls end with its one report.
+  sent = engine.messages.length
+
+  const first = $.tool.call(call('feedback', { items: [{ team: 'implementers', task_ids: ['T1'], message: 'T1 again.' }] }, orch))
+  const second = $.tool.call(call('feedback', { items: [{ team: 'implementers', task_ids: ['T3'], message: 'T3 again.' }] }, orch))
+
+  await engine.settle(2)
+  expect(engine.messages.slice(sent).map(message => [message.to, message.text])).toEqual([
+    [impl1, 'From the orchestrator, on T1:\n\nT1 again.\n\nFix it, then report again as before.'],
+    [impl1, 'From the orchestrator, on T3:\n\nT3 again.\n\nFix it, then report again as before.'],
+  ])
+  expect([sideOf('T1'), sideOf('T3')]).toEqual(['working', 'working'])
+  await $.agent.report(report(impl1, 'atelier:implementer', 'fixed both again'))
+  expect(String((await first).result)).toBe('### implementers-1 (T1): completed\nfixed both again')
+  expect(String((await second).result)).toBe(
+    '### implementers-1 (T3): completed\nfixed both again\n(implementers-1 was already at work when this call came: the message reached it there, and this is the report it ended that work with. Send it again if the report does not answer it.)',
+  )
+  await engine.tick()
+  expect([sideOf('T1'), sideOf('T3'), roundsOf('T1'), roundsOf('T3')]).toEqual(['reported', 'reported', 2, 2])
+  expect(feedbackLines().slice(1)).toEqual(['feedback to implementers-1 on T1', 'feedback to implementers-1 on T3, at work'])
+
+  // The run goes on: the orchestrator reports, and the tests run.
+  await $.agent.report(report(orch, 'atelier:orchestrator-build', 'Fixed T1 and T3.'))
+  await engine.settle()
+  expect(engine.commands).toEqual(['sh -c npm test'])
+  expect(runOf(engine).passes.find(item => item.stage === 'build')?.verdict).toBe('pass')
+})
+
 test('with no config the project is read: each toolchain has its testers and its tests', async ($, on) => {
   const engine = world(on, {
     'backend/Cargo.toml': '[package]\nname = "backend"\n',

@@ -3334,16 +3334,63 @@ export const register: Register = on => {
     const spec = await readSpec($, run)
     let made = 0
 
-    /** Wakes one agent with the message, or starts a new one in its place when it cannot be woken. */
-    const woken = async (team: Team, worker: Worker, ids: readonly string[], message: string, fresh: () => Promise<string>): Promise<string> => {
+    /** A fix asked of an agent: the tasks it is on, none for a team that reads, and what the orchestrator says of them. */
+    type Ask = { ids: readonly string[]; message: string }
+
+    /**
+     * Wakes one agent with all this call asks of it, or starts a new one in
+     * its place when it cannot be woken. An agent at work for an earlier call,
+     * its feedback or its dispatch, is sent the message and waited on through
+     * that call's wait: the agent reports once, and a second wait of its own
+     * would take that report from the first, which would then wait for good.
+     */
+    const woken = async (team: Team, worker: Worker, asks: readonly Ask[], fresh: (ids: readonly string[], message: string) => Promise<string>): Promise<string> => {
+      const ids = [...new Set(asks.flatMap(ask => ask.ids))]
+      // Several messages go as one, each under its tasks.
+      const message = asks.map(ask => (asks.length === 1 || ask.ids.length === 0 ? '' : 'On ' + ask.ids.join(', ') + ':\n\n') + ask.message).join('\n\n---\n\n')
+      const said = 'From the orchestrator' + (asks.length > 1 || ids.length === 0 ? '' : ', on ' + ids.join(', ')) + ':\n\n' + message + '\n\nFix it, then report again as before.'
+      const before = awaited.get(worker.id)
+
+      if (before !== undefined) {
+        const isDelivered = await wake(run.id, worker.id, said)
+        const given = isDelivered ? await tell($, run.id, worker.label, [['Message', said]]) : undefined
+
+        await mutate($, run.id, (current, at) =>
+          logged(
+            isDelivered ? withSide(current, team.name, ids, 'working') : current,
+            at,
+            'feedback to ' + worker.label + (ids.length === 0 ? '' : ' on ' + ids.join(', ')) + (isDelivered ? ', at work' : ' not sent: it was at work and could not be reached'),
+            given,
+          ),
+        )
+
+        const report = await held($, before)
+
+        if (isDelivered) {
+          await mutate($, run.id, current => withSide(current, team.name, ids, sideAfter(report)))
+        }
+
+        return (
+          reportBlock(worker.label, ids, report) +
+          '\n(' +
+          worker.label +
+          (isDelivered
+            ? ' was already at work when this call came: the message reached it there, and this is the report it ended that work with. Send it again if the report does not answer it.)'
+            : ' was already at work when this call came, and the message did not reach it: send it again once it has reported.)')
+        )
+      }
+
       const waiting = waitReport($, run.id, worker.id)
-      const said = 'From the orchestrator' + (ids.length === 0 ? '' : ', on ' + ids.join(', ')) + ':\n\n' + message + '\n\nFix it, then report again as before.'
 
       if (!(await wake(run.id, worker.id, said))) {
+        // A call that came meanwhile waits on this wait: it ends, as this agent will not report.
+        const waiter = reportWaiters.get(worker.id)
+
         reportWaiters.delete(worker.id)
         awaited.delete(worker.id)
+        waiter?.resolve({ status: 'failed', text: 'could not be woken: a new agent was started in its place' })
 
-        return fresh()
+        return fresh(ids, message)
       }
 
       const given = await tell($, run.id, worker.label, [['Message', said]])
@@ -3367,67 +3414,78 @@ export const register: Register = on => {
       return reportBlock(worker.label, ids, report)
     }
 
-    const reports = await Promise.all(
-      items.flatMap(item => {
-        const team = item.team
+    // What each agent is asked, put together across the items: one named by
+    // several is woken once and reports once. The tasks no agent held yet go
+    // to a new one, item by item.
+    const asked = new Map<string, { team: Team; worker: Worker; asks: Ask[] }>()
+    const unheld: { team: Team; ids: string[]; message: string }[] = []
 
-        if (team === undefined) {
-          return []
+    for (const item of items) {
+      const team = item.team
+
+      if (team === undefined) {
+        continue
+      }
+
+      if (!writes(team)) {
+        for (const worker of readersOf(team)) {
+          asked.set(worker.id, { team, worker, asks: [...(asked.get(worker.id)?.asks ?? []), { ids: [], message: item.message }] })
         }
 
-        if (!writes(team)) {
-          const input = inputOf(run, pass)
+        continue
+      }
 
-          return readersOf(team).map(worker =>
-            woken(team, worker, [], item.message, () => {
-              made += 1
+      // The agent that last held each task, and the tasks it is woken for.
+      const holders = new Map<string, string[]>()
+      const orphans: string[] = []
 
-              const label = team.name + '-' + (run.workers.filter(other => other.team === team.name).length + made)
+      for (const id of item.ids) {
+        const holder = run.workers.findLast(worker => worker.team === team.name && worker.id !== '' && worker.taskIds.includes(id))
 
-              return runAgent($, seat, team, label, [], stageBrief(run, spec, stage, null, input, item.message))
-            }),
-          )
+        if (holder === undefined) {
+          orphans.push(id)
+        } else {
+          holders.set(holder.id, [...(holders.get(holder.id) ?? []), id])
         }
+      }
 
-        // The agent that last held each task, and the tasks it is woken for.
-        const holders = new Map<string, string[]>()
-        const orphans: string[] = []
+      for (const [agentId, ids] of holders) {
+        const worker = run.workers.find(other => other.id === agentId) as Worker
 
-        for (const id of item.ids) {
-          const holder = run.workers.findLast(worker => worker.team === team.name && worker.id !== '' && worker.taskIds.includes(id))
+        asked.set(agentId, { team, worker, asks: [...(asked.get(agentId)?.asks ?? []), { ids, message: item.message }] })
+      }
 
-          if (holder === undefined) {
-            orphans.push(id)
-          } else {
-            holders.set(holder.id, [...(holders.get(holder.id) ?? []), id])
-          }
-        }
+      if (orphans.length > 0) {
+        unheld.push({ team, ids: orphans, message: item.message })
+      }
+    }
 
-        const fresh = async (ids: readonly string[]): Promise<string> => {
-          made += 1
+    /** A new agent of a team in the place of one that cannot be woken, or for tasks none held. */
+    const fresh = async (team: Team, ids: readonly string[], message: string): Promise<string> => {
+      made += 1
 
-          const tasks = run.tasks.filter(task => ids.includes(task.id))
-          const label = team.name + '-' + (run.workers.filter(worker => worker.team === team.name).length + made)
+      const label = team.name + '-' + (run.workers.filter(worker => worker.team === team.name).length + made)
 
-          return runAgent(
-            $,
-            seat,
-            team,
-            label,
-            ids,
-            workerBrief(run, spec, team, label, tasks) + '\n\n---\n\nAnother agent already worked on these tasks; its files are in place. The orchestrator asks for this fix:\n\n' + item.message,
-          )
-        }
+      if (!writes(team)) {
+        return runAgent($, seat, team, label, [], stageBrief(run, spec, stage, null, inputOf(run, pass), message))
+      }
 
-        const wakes = [...holders].map(([agentId, ids]) => {
-          const worker = run.workers.find(other => other.id === agentId) as Worker
+      const tasks = run.tasks.filter(task => ids.includes(task.id))
 
-          return woken(team, worker, ids, item.message, () => fresh(ids))
-        })
+      return runAgent(
+        $,
+        seat,
+        team,
+        label,
+        ids,
+        workerBrief(run, spec, team, label, tasks) + '\n\n---\n\nAnother agent already worked on these tasks; its files are in place. The orchestrator asks for this fix:\n\n' + message,
+      )
+    }
 
-        return orphans.length === 0 ? wakes : [...wakes, fresh(orphans)]
-      }),
-    )
+    const reports = await Promise.all([
+      ...[...asked.values()].map(({ team, worker, asks }) => woken(team, worker, asks, (ids, message) => fresh(team, ids, message))),
+      ...unheld.map(item => fresh(item.team, item.ids, item.message)),
+    ])
 
     return { result: reports.join('\n\n') }
   })
