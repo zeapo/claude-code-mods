@@ -91,7 +91,7 @@ claude plugin update effort-router
 
 ## Developing
 
-Want to run a mod from a clone, or add one? See [CONTRIBUTING.md](CONTRIBUTING.md).
+Want to run a mod from a clone, or add one? See [CONTRIBUTING.md](CONTRIBUTING.md). Checks, versions and release tags go through the `justfile`: `just` lists the recipes.
 
 ## License
 

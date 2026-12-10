@@ -10,7 +10,7 @@ load its folder for one session; the session reloads the mod each time one of
 its files is saved:
 
 ```sh
-claude --plugin-dir mods/effort-router
+just dev effort-router      # claude --plugin-dir mods/effort-router
 ```
 
 To run it from the clone in every session, add the clone as the marketplace
@@ -31,8 +31,7 @@ the hooks module, and run it from the clone as described under
 [Working on a mod from a clone](#working-on-a-mod-from-a-clone).
 
 ```sh
-claude plugin validate mods/<name>   # what the engine will accept or refuse
-claude plugin test mods/<name>       # the mod's *.test.ts
+just check <name>   # validates the mod and the marketplace, then runs its tests
 ```
 
 Then give the mod its row in the table under [Mods](README.md#mods), and a
@@ -47,6 +46,26 @@ installed from the marketplace.
 Once pushed, the mod installs by its name like the others. A change to a mod
 already published reaches its installed copies through `claude plugin update`:
 raise `version` in its `plugin.json` with the change.
+
+## Checks, versions and releases
+
+Everything goes through the `justfile` at the root ([just](https://just.systems)
+is the only tool to install beside Claude Code and Node). `just` alone lists
+the recipes.
+
+| Recipe | What it does |
+| --- | --- |
+| `just mods` | The mods, each with its version and whether that version is tagged |
+| `just check [name]` | Validates the mod and the marketplace and runs the mod's tests; with no name, for every mod. `just validate` and `just test` do one half each |
+| `just bump <name> [patch\|minor\|major\|1.2.3]` | Raises the version in the mod's `plugin.json`; `patch` when left out |
+| `just tag-dry <name>` | Shows the tag a release would get, without creating it |
+| `just tag <name>` | From `main`, level with `origin/main`: runs the checks, then creates and pushes `<name>--v<version>` |
+| `just release` | Tags every mod whose current version has no tag yet |
+| `just dev <name>` | Starts a session with the mod loaded from the clone |
+
+A release goes: `just bump <name>` with the change, `just check <name>`,
+commit, merge to `main`, then `just tag <name>` (or `just release`) from
+`main`.
 
 `.claude-plugin/types/` inside a mod is written by Claude Code and ignored by
 git.
