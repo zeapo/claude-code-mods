@@ -1,0 +1,284 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1200 1256" width="1200" height="1256" role="img" aria-labelledby="title desc">
+  <title id="title">atelier: how a design goes through build, tests and review, and comes back to you</title>
+  <desc id="desc">A floor plan of a workshop in three rooms, seen from above. Above the rooms, outside all three and joined to their outer wall, is the workflow file, .atelier/atelier.yml: it is yours, not the design lead's, and atelier reads it: the stages, the teams, how many agents each gets, their models, the rounds and the command that runs the tests. Every room works by it. In the design room on the left, you talk to the design lead, the main loop of the session on your session's model, and to nobody else. The lead writes the design down as a spec, .atelier/specs/&amp;lt;slug&amp;gt;.md, which ends with a contract cut into tasks, and calls in critics before any run: zero to three agents on opus at medium effort, which read the spec, one angle each, for feasibility, simplicity and the contract. The lead then calls start, with the spec and its tasks, and the run goes through its stages, build, tests and review, moved from one to the next by the mod. In the build room an orchestrator, on opus at medium effort, works in the background: it dispatches the build's teams and runs no tests; it reads files and writes none. Two benches start from it at the same time: implementers, one or two agents on opus at medium effort, write the code and never the tests; testers, one or two agents on opus at medium effort, write the tests from the same contract and never the code. Each agent gets the spec and its own files. A glass partition stands between the benches: no messages between the teams, no writing the other's files, and reading is open. Both benches end at the tests gate, a command the mod runs. A failure's output goes back to the build: the orchestrator is woken with it, finds the task at fault and wakes its team, for example to tell the implementers the code is wrong. This happens up to max_rounds times; then the lead asks you whether to retry, continue or stop. What the spec does not settle goes up from the orchestrator to the lead as a question, and from the lead to you; the answer comes back down. Once the tests pass, reviewers in the review room, one to three agents on fable at medium effort, read the result, one angle each: the spec, correctness and the tests. Each reviewer sorts what it finds in two. What is to fix, what the spec or the project's conventions already settle, goes back to the build once, through a door between the two rooms, and the run goes on. What is to decide is kept for you: at the end, one message brings the lead each stage's report and what is to decide, and so you. A panel at the bottom shows the band above the prompt: the ATELIER badge, the design lead and the subject, #123 Retry policy for the HTTP client; then the stages, design done, build under way, tests, review and done still to come, a return under way, tests sent back to build, round 2 of 3, a progress bar, 2 of 7 tasks green, 2 failing and 1 question for you. Below it, the board opened by /atelier board has one column per state: Backlog, In progress, Ready to test, Failing, Passing and Blocked, with a card per task. A line at the foot says that the teams are kept apart by hooks: no agent of a run can message or start another, and no team of a run can write a path another team owns.</desc>
+  <style>
+    text { font-family: ui-sans-serif, system-ui, -apple-system, "Segoe UI", sans-serif; }
+    .mono { font-family: ui-monospace, SFMono-Regular, "SF Mono", Menlo, Consolas, "Liberation Mono", monospace; }
+    .b { font-weight: 600; }
+    .card { fill: #f6f8fa; stroke: #d1d9e0; }
+    .ink { fill: #1f2328; }
+    .mute { fill: #59636e; }
+    .on { fill: #ffffff; }
+    .box { fill: #ffffff; stroke: #afb8c1; }
+    .panel { fill: #ffffff; stroke: #d1d9e0; }
+    .rule { stroke: #d1d9e0; }
+    .pill { fill: #ffffff; stroke: #6e7781; }
+    .stop { fill: #f6f8fa; }
+    .rail { stroke: #6e7781; }
+    .rail-fill { fill: #6e7781; }
+    .rail-mute { stroke: #59636e; }
+    .wall { stroke: #c4ccd4; }
+    .glass { fill: #e3edf6; }
+    .glass-edge { stroke: #8aa4bf; }
+    .design { fill: #a95300; }
+    .impl { fill: #2c62a8; }
+    .test { fill: #0b7a75; }
+    .review { fill: #7c3aed; }
+    .pass { fill: #2f7d4f; }
+    .fail { fill: #b93a32; }
+    .warn { fill: #a66a00; }
+    .rail-design { stroke: #a95300; }
+    .rail-impl { stroke: #2c62a8; }
+    .rail-test { stroke: #0b7a75; }
+    .rail-review { stroke: #7c3aed; }
+    .rail-pass { stroke: #2f7d4f; }
+    .rail-fail { stroke: #b93a32; }
+    .rail-warn { stroke: #a66a00; }
+    @media (prefers-color-scheme: dark) {
+      .card { fill: #151b23; stroke: #3d444d; }
+      .ink { fill: #e6edf3; }
+      .mute { fill: #9198a1; }
+      .on { fill: #0d1117; }
+      .box { fill: #0d1117; stroke: #4f5964; }
+      .panel { fill: #0d1117; stroke: #3d444d; }
+      .rule { stroke: #3d444d; }
+      .pill { fill: #0d1117; stroke: #8b949e; }
+      .stop { fill: #151b23; }
+      .rail { stroke: #8b949e; }
+      .rail-fill { fill: #8b949e; }
+      .rail-mute { stroke: #9198a1; }
+      .wall { stroke: #3d444d; }
+      .glass { fill: #1a2633; }
+      .glass-edge { stroke: #52708f; }
+      .design { fill: #f0a33a; }
+      .impl { fill: #7fb0ee; }
+      .test { fill: #2dd4bf; }
+      .review { fill: #b49cfc; }
+      .pass { fill: #6cc08b; }
+      .fail { fill: #ef7d74; }
+      .warn { fill: #e0b050; }
+      .rail-design { stroke: #f0a33a; }
+      .rail-impl { stroke: #7fb0ee; }
+      .rail-test { stroke: #2dd4bf; }
+      .rail-review { stroke: #b49cfc; }
+      .rail-pass { stroke: #6cc08b; }
+      .rail-fail { stroke: #ef7d74; }
+      .rail-warn { stroke: #e0b050; }
+    }
+    /* Motion is decoration: the still drawing says everything. */
+    @media (prefers-reduced-motion: reduce) {
+      .motion { display: none; }
+    }
+    @media (prefers-reduced-motion: no-preference) {
+      .still { display: none; }
+    }
+  </style>
+  <rect x="1" y="1" width="1198" height="1254" rx="20" class="card" stroke-width="1.5"/>
+  <text x="48" y="64" class="ink b" font-size="26">atelier</text>
+  <text x="48" y="96" class="mute" font-size="17">You talk to the design lead, and to nobody else. Behind it, a run goes through build, tests and review, with teams kept apart.</text>
+  <g fill="none" class="wall" stroke-width="7">
+    <path d="M32 128 H1168 V744 H900 V908 H380 V744 H32 Z"/>
+    <path d="M380 128 V172 M380 208 V218 M380 254 V300 M380 336 V744 M900 128 V172 M900 208 V382 M900 418 V606 M900 642 V744"/>
+  </g>
+  <rect x="596" y="20" width="572" height="54" rx="10" class="box" stroke-width="1.5"/>
+  <text x="614" y="43" font-size="15"><tspan class="ink mono b">.atelier/atelier.yml</tspan><tspan class="ink" dx="10">the workflow, common to the three rooms</tspan></text>
+  <text x="614" y="63" class="mute" font-size="14">yours, not the lead’s: stages, teams, agents, models, rounds, the tests command</text>
+  <path d="M1034 74 L1034 124" class="rail-mute" stroke-width="2" fill="none" stroke-dasharray="6 5"/>
+  <text x="56" y="164" class="mute b" font-size="13" letter-spacing="1.5">DESIGN</text>
+  <text x="404" y="164" class="mute b" font-size="13" letter-spacing="1.5">BUILD</text>
+  <text x="924" y="164" class="mute b" font-size="13" letter-spacing="1.5">REVIEW</text>
+  <rect x="480" y="578" width="300" height="70" class="glass"/>
+  <path d="M480 578 H780 M480 648 H780" class="glass-edge" stroke-width="2" fill="none"/>
+  <path d="M494 636 L508 590 M503 634 L512 608 M746 636 L760 590 M755 634 L764 608" class="glass-edge" stroke-width="1.5" fill="none" stroke-linecap="round"/>
+  <text x="630" y="601" class="ink" font-size="14" text-anchor="middle">no messages between teams</text>
+  <text x="630" y="620" class="ink" font-size="14" text-anchor="middle">no writing the other’s files</text>
+  <text x="630" y="639" class="mute" font-size="14" text-anchor="middle">reading is open</text>
+  <g>
+    <path d="M80 226 L80 270" class="rail-design" stroke-width="2.5" fill="none"/>
+    <path d="M80 270 L74.5 259 L85.5 259 Z" class="design"/><path d="M80 226 L85.5 237 L74.5 237 Z" class="design"/>
+    <path d="M96 346 L96 388" class="rail-design" stroke-width="2.5" fill="none"/>
+    <path d="M96 388 L90.5 377 L101.5 377 Z" class="design"/>
+    <path d="M96 516 L96 590" class="rail-design" stroke-width="2" fill="none" stroke-dasharray="6 5"/>
+    <path d="M360 318 L450 318" class="rail-design" stroke-width="3" fill="none"/>
+    <path d="M450 318 L439 323.5 L439 312.5 Z" class="design"/>
+    <path d="M720 270 L720 250 Q720 236 706 236 L344 236 Q330 236 330 250 L330 270" class="rail" stroke-width="2.5" fill="none"/>
+    <path d="M720 270 L714.5 259 L725.5 259 Z" class="rail-fill"/><path d="M330 270 L324.5 259 L335.5 259 Z" class="rail-fill"/>
+    <path d="M1040 380 L1040 204 Q1040 190 1026 190 L274 190 Q260 190 260 204 L260 270" class="rail-review" stroke-width="3" fill="none"/>
+    <path d="M260 270 L254.5 259 L265.5 259 Z" class="review"/>
+    <path d="M920 400 L810 400" class="rail-review" stroke-width="3" fill="none"/>
+    <path d="M810 400 L821 394.5 L821 405.5 Z" class="review"/>
+    <path d="M470 432 L470 452" class="rail" stroke-width="3" fill="none"/>
+    <path d="M470 452 L470 691 Q470 715 494 715 L796 715" class="rail-test" stroke-width="4" fill="none"/>
+    <path d="M470 452 C470 492 480 522 514 522 L796 522" class="rail-impl" stroke-width="4" fill="none"/>
+    <path d="M796 522 L785 527.5 L785 516.5 Z" class="impl"/><path d="M796 715 L785 720.5 L785 709.5 Z" class="test"/>
+    <path d="M872 624 L1026 624 Q1040 624 1040 610 L1040 532" class="rail-pass" stroke-width="3.5" fill="none"/>
+    <path d="M1040 532 L1045.5 543 L1034.5 543 Z" class="pass"/>
+    <path d="M834 770 L834 800 Q834 814 820 814 L434 814 Q420 814 420 800 L420 410 Q420 396 434 396 L450 396" class="rail-fail" stroke-width="3.5" fill="none"/>
+    <path d="M450 396 L439 401.5 L439 390.5 Z" class="fail"/>
+  </g>
+  <text x="417" y="300" class="design mono b" font-size="15" text-anchor="middle">start</text>
+  <text x="555" y="226" class="mute" font-size="15" text-anchor="middle">questions go up, answers come down</text>
+  <text x="664" y="157" class="review" font-size="15" text-anchor="middle">at the end, one message brings the lead each stage’s report</text>
+  <text x="664" y="177" class="review" font-size="15" text-anchor="middle">and what is to decide, and so you</text>
+  <text x="855" y="381" class="review" font-size="15" text-anchor="middle">to fix, once</text>
+  <text x="110" y="371" class="mute" font-size="14">writes the spec, one per design</text>
+  <text x="110" y="558" class="mute" font-size="14">called in by the lead, before any run</text>
+  <text x="918" y="602" class="pass b" font-size="15">pass</text>
+  <text x="804" y="798" class="fail b" font-size="15" text-anchor="end">fail</text>
+  <text x="640" y="844" class="mute" font-size="15" text-anchor="middle">a failure’s output goes back to the build, where the orchestrator</text>
+  <text x="640" y="866" class="mute" font-size="15" text-anchor="middle">finds the task at fault and wakes its team, up to <tspan class="mono">max_rounds</tspan> times;</text>
+  <text x="640" y="888" class="mute" font-size="15" text-anchor="middle">then the lead asks you: retry, continue or stop</text>
+  <text x="500" y="456" class="mute" font-size="14">both at once, each agent with the spec and its own files</text>
+  <g class="motion">
+    <g opacity="0"><animate attributeName="opacity" dur="55.2s" repeatCount="indefinite" keyTimes="0;0.0072;0.0127;0.0453;0.0471;1" values="0;0;1;1;0;0"/><animateMotion dur="55.2s" repeatCount="indefinite" calcMode="linear" keyTimes="0;0.0072;0.0199;0.0308;0.0453;1" keyPoints="0;0;0.275;0.275;1;1" path="M320 318 L560 318"/>
+      <rect x="-22" y="-13" width="44" height="26" rx="13" class="pill" stroke-width="1.5"/><text y="5" class="ink mono" font-size="14" text-anchor="middle">T1</text></g>
+    <g opacity="0"><animate attributeName="opacity" dur="55.2s" repeatCount="indefinite" keyTimes="0;0.0652;0.0688;0.1594;0.1612;1" values="0;0;1;1;0;0"/><animateMotion dur="55.2s" repeatCount="indefinite" calcMode="linear" keyTimes="0;0.0652;0.0869;0.0942;0.1377;0.1449;0.1594;1" keyPoints="0;0;0.389;0.5761;0.5761;0.7631;1;1" path="M470 386 L470 452 C470 492 480 522 514 522 L834 522"/>
+      <rect x="-22" y="-13" width="44" height="26" rx="13" class="impl"/><text y="5" class="on mono b" font-size="14" text-anchor="middle">T1</text></g>
+    <g opacity="0"><animate attributeName="opacity" dur="55.2s" repeatCount="indefinite" keyTimes="0;0.0652;0.0688;0.1594;0.1612;1" values="0;0;1;1;0;0"/><animateMotion dur="55.2s" repeatCount="indefinite" calcMode="linear" keyTimes="0;0.0652;0.0869;0.0942;0.1377;0.1449;0.1594;1" keyPoints="0;0;0.5683;0.7035;0.7035;0.8343;1;1" path="M470 386 L470 691 Q470 715 494 715 L834 715"/>
+      <rect x="-22" y="-13" width="44" height="26" rx="13" class="test"/><text y="5" class="on mono b" font-size="14" text-anchor="middle">T1</text></g>
+    <g opacity="0"><animate attributeName="opacity" dur="55.2s" repeatCount="indefinite" keyTimes="0;0.192;0.1957;0.2536;0.2554;1" values="0;0;1;1;0;0"/><animateMotion dur="55.2s" repeatCount="indefinite" calcMode="linear" keyTimes="0;0.192;0.2536;1" keyPoints="0.0454;0.0454;1;1" path="M834 740 L834 800 Q834 814 820 814 L434 814 Q420 814 420 800 L420 410 Q420 396 434 396 L520 396"/>
+      <rect x="-22" y="-13" width="44" height="26" rx="13" class="fail"/><text y="5" class="on mono b" font-size="14" text-anchor="middle">T1</text></g>
+    <g opacity="0"><animate attributeName="opacity" dur="55.2s" repeatCount="indefinite" keyTimes="0;0.2863;0.2898;0.3514;0.3533;1" values="0;0;1;1;0;0"/><animateMotion dur="55.2s" repeatCount="indefinite" calcMode="linear" keyTimes="0;0.2863;0.3062;0.3134;0.3297;0.3369;0.3514;1" keyPoints="0;0;0.5683;0.7035;0.7035;0.8343;1;1" path="M470 386 L470 691 Q470 715 494 715 L834 715"/>
+      <rect x="-22" y="-13" width="44" height="26" rx="13" class="test"/><text y="5" class="on mono b" font-size="14" text-anchor="middle">T1</text></g>
+    <g opacity="0"><animate attributeName="opacity" dur="55.2s" repeatCount="indefinite" keyTimes="0;0.3841;0.3877;0.4457;0.4475;1" values="0;0;1;1;0;0"/><animateMotion dur="55.2s" repeatCount="indefinite" calcMode="linear" keyTimes="0;0.3841;0.4457;1" keyPoints="0.0454;0.0454;1;1" path="M834 740 L834 800 Q834 814 820 814 L434 814 Q420 814 420 800 L420 410 Q420 396 434 396 L520 396"/>
+      <rect x="-22" y="-13" width="44" height="26" rx="13" class="fail"/><text y="5" class="on mono b" font-size="14" text-anchor="middle">T1</text></g>
+    <g opacity="0"><animate attributeName="opacity" dur="55.2s" repeatCount="indefinite" keyTimes="0;0.4782;0.4819;0.5435;0.5453;1" values="0;0;1;1;0;0"/><animateMotion dur="55.2s" repeatCount="indefinite" calcMode="linear" keyTimes="0;0.4782;0.4982;0.5054;0.5217;0.529;0.5435;1" keyPoints="0;0;0.389;0.5761;0.5761;0.7631;1;1" path="M470 386 L470 452 C470 492 480 522 514 522 L834 522"/>
+      <rect x="-22" y="-13" width="44" height="26" rx="13" class="impl"/><text y="5" class="on mono b" font-size="14" text-anchor="middle">T1</text></g>
+    <g opacity="0"><animate attributeName="opacity" dur="55.2s" repeatCount="indefinite" keyTimes="0;0.5761;0.5797;0.6014;0.6032;1" values="0;0;1;1;0;0"/><animateMotion dur="55.2s" repeatCount="indefinite" calcMode="linear" keyTimes="0;0.5761;0.6014;1" keyPoints="0.1262;0.1262;1;1" path="M834 624 L1026 624 Q1040 624 1040 610 L1040 492"/>
+      <rect x="-22" y="-13" width="44" height="26" rx="13" class="pass"/><text y="5" class="on mono b" font-size="14" text-anchor="middle">T1</text></g>
+    <g opacity="0"><animate attributeName="opacity" dur="55.2s" repeatCount="indefinite" keyTimes="0;0.8043;0.808;0.9058;0.9076;1" values="0;0;1;1;0;0"/><animateMotion dur="55.2s" repeatCount="indefinite" calcMode="linear" keyTimes="0;0.8043;0.9058;1" keyPoints="0.0514;0.0514;1;1" path="M1040 420 L1040 204 Q1040 190 1026 190 L274 190 Q260 190 260 204 L260 300"/>
+      <rect x="-38" y="-13" width="76" height="26" rx="13" class="review"/><text y="5" class="on mono b" font-size="14" text-anchor="middle">review</text></g>
+    <g opacity="0"><animate attributeName="opacity" dur="55.2s" repeatCount="indefinite" keyTimes="0;0.9113;0.9139;0.9293;0.9347;1" values="0;0;1;1;0;0"/><animateMotion dur="55.2s" repeatCount="indefinite" calcMode="linear" keyTimes="0;0.9113;0.9293;1" keyPoints="0.3125;0.3125;0.625;0.625" path="M80 290 L80 196"/>
+      <circle r="6" class="review"/></g>
+    <g opacity="0"><animate attributeName="opacity" dur="55.2s" repeatCount="indefinite" keyTimes="0;0.6395;0.6431;0.6721;0.6739;1" values="0;0;1;1;0;0"/><animateMotion dur="55.2s" repeatCount="indefinite" calcMode="linear" keyTimes="0;0.6395;0.6721;1" keyPoints="0;0;1;1" path="M985 400 L745 400"/>
+      <rect x="-59" y="-13" width="118" height="26" rx="13" class="review"/><text y="5" class="on mono b" font-size="14" text-anchor="middle">to fix, once</text></g>
+    <g opacity="0"><animate attributeName="opacity" dur="55.2s" repeatCount="indefinite" keyTimes="0;0.7047;0.7083;0.7699;0.7717;1" values="0;0;1;1;0;0"/><animateMotion dur="55.2s" repeatCount="indefinite" calcMode="linear" keyTimes="0;0.7047;0.7246;0.7319;0.7482;0.7554;0.7699;1" keyPoints="0;0;0.389;0.5761;0.5761;0.7631;1;1" path="M470 386 L470 452 C470 492 480 522 514 522 L834 522"/>
+      <rect x="-22" y="-13" width="44" height="26" rx="13" class="impl"/><text y="5" class="on mono b" font-size="14" text-anchor="middle">T1</text></g>
+  </g>
+  <circle cx="80" cy="190" r="8" class="design"/>
+  <path d="M65 216 C65 201 95 201 95 216 Z" class="design"/>
+  <text x="104" y="209" class="ink b" font-size="17">you</text>
+  <rect x="56" y="270" width="304" height="76" rx="12" class="box" stroke-width="1.5"/>
+  <rect x="56" y="270" width="304" height="76" rx="12" fill="none" class="rail-design" stroke-width="2.5"/>
+  <text x="76" y="301" class="ink b" font-size="20">design lead</text>
+  <text x="76" y="327" class="mute" font-size="15">the main loop · your session’s model</text>
+  <path d="M56 388 H344 L360 404 V516 H56 Z" class="box" stroke-width="1.5"/>
+  <path d="M344 388 V404 H360" class="box" stroke-width="1.5" fill="none"/>
+  <text x="74" y="418" class="ink mono" font-size="15">.atelier/specs/&lt;slug&gt;.md</text>
+  <text x="74" y="442" class="mute" font-size="15">ends with a contract cut into tasks</text>
+  <path d="M74 458 H342" class="rule" stroke-width="1"/>
+  <rect x="74" y="472" width="34" height="26" rx="5" class="pill" stroke-width="1.2"/>
+  <text x="91" y="490" class="ink mono" font-size="14" text-anchor="middle">T1</text>
+  <rect x="114" y="472" width="34" height="26" rx="5" class="pill" stroke-width="1.2"/>
+  <text x="131" y="490" class="ink mono" font-size="14" text-anchor="middle">T2</text>
+  <rect x="154" y="472" width="34" height="26" rx="5" class="pill" stroke-width="1.2"/>
+  <text x="171" y="490" class="ink mono" font-size="14" text-anchor="middle">T3</text>
+  <rect x="194" y="472" width="34" height="26" rx="5" class="pill" stroke-width="1.2"/>
+  <text x="211" y="490" class="ink mono" font-size="14" text-anchor="middle">T4</text>
+  <rect x="234" y="472" width="34" height="26" rx="5" class="pill" stroke-width="1.2"/>
+  <text x="251" y="490" class="ink mono" font-size="14" text-anchor="middle">T5</text>
+  <rect x="274" y="472" width="34" height="26" rx="5" class="pill" stroke-width="1.2"/>
+  <text x="291" y="490" class="ink mono" font-size="14" text-anchor="middle">T6</text>
+  <rect x="314" y="472" width="34" height="26" rx="5" class="pill" stroke-width="1.2"/>
+  <text x="331" y="490" class="ink mono" font-size="14" text-anchor="middle">T7</text>
+  <rect x="56" y="590" width="304" height="120" rx="12" class="box" stroke-width="1.5"/>
+  <text x="76" y="620" class="ink b" font-size="20">critics</text>
+  <text x="76" y="644" class="ink" font-size="15">read the spec, one angle each</text>
+  <text x="76" y="666" class="mute" font-size="15">feasibility · simplicity · contract</text>
+  <text x="76" y="692" class="mute mono" font-size="14">0-3 · opus · medium</text>
+  <rect x="450" y="270" width="360" height="162" rx="12" class="box" stroke-width="1.5"/>
+  <text x="470" y="300" class="ink b" font-size="20">orchestrator</text>
+  <text x="470" y="326" class="mute" font-size="15">in the background · reads files, writes none</text>
+  <text x="470" y="350" class="ink" font-size="15">dispatches the build’s teams · runs no tests</text>
+  <text x="470" y="371" class="ink" font-size="15">woken with what comes back, it finds</text>
+  <text x="470" y="392" class="ink" font-size="15">the task at fault and wakes its team</text>
+  <text x="470" y="416" class="mute mono" font-size="14">opus · medium</text>
+  <rect x="500" y="478" width="260" height="88" rx="12" class="box" stroke-width="1.5"/>
+  <rect x="500" y="478" width="260" height="88" rx="12" fill="none" class="rail-impl" stroke-width="2"/>
+  <text x="520" y="506" class="impl b" font-size="18">implementers</text>
+  <text x="520" y="530" class="ink" font-size="15">write the code, never the tests</text>
+  <text x="520" y="553" class="mute mono" font-size="14">1-2 · opus · medium</text>
+  <rect x="500" y="660" width="260" height="110" rx="12" class="box" stroke-width="1.5"/>
+  <rect x="500" y="660" width="260" height="110" rx="12" fill="none" class="rail-test" stroke-width="2"/>
+  <text x="520" y="688" class="test b" font-size="18">testers</text>
+  <text x="520" y="712" class="ink" font-size="15">write the tests from the same</text>
+  <text x="520" y="734" class="ink" font-size="15">contract, never the code</text>
+  <text x="520" y="757" class="mute mono" font-size="14">1-2 · opus · medium</text>
+  <rect x="796" y="478" width="76" height="292" rx="10" class="box" stroke-width="1.5"/>
+  <path d="M812 492 V584 M812 670 V756 M823 492 V584 M823 670 V756 M834 492 V584 M834 670 V756 M845 492 V584 M845 670 V756 M856 492 V584 M856 670 V756" class="rule" stroke-width="2" stroke-linecap="round" fill="none"/>
+  <g class="motion">
+    <g opacity="0"><animate attributeName="opacity" dur="55.2s" repeatCount="indefinite" keyTimes="0;0.1631;0.1685;0.183;0.1884;1" values="0;0;1;1;0;0"/><rect x="796" y="478" width="76" height="292" rx="10" class="fail" fill-opacity="0.16"/><rect x="796" y="478" width="76" height="292" rx="10" fill="none" class="rail-fail" stroke-width="3"/></g>
+    <g opacity="0"><animate attributeName="opacity" dur="55.2s" repeatCount="indefinite" keyTimes="0;0.3551;0.3605;0.375;0.3804;1" values="0;0;1;1;0;0"/><rect x="796" y="478" width="76" height="292" rx="10" class="fail" fill-opacity="0.16"/><rect x="796" y="478" width="76" height="292" rx="10" fill="none" class="rail-fail" stroke-width="3"/></g>
+    <g opacity="0"><animate attributeName="opacity" dur="55.2s" repeatCount="indefinite" keyTimes="0;0.5471;0.5525;0.567;0.5725;1" values="0;0;1;1;0;0"/><rect x="796" y="478" width="76" height="292" rx="10" class="pass" fill-opacity="0.16"/><rect x="796" y="478" width="76" height="292" rx="10" fill="none" class="rail-pass" stroke-width="3"/></g>
+    <g opacity="0"><animate attributeName="opacity" dur="55.2s" repeatCount="indefinite" keyTimes="0;0.7736;0.779;0.7935;0.7989;1" values="0;0;1;1;0;0"/><rect x="796" y="478" width="76" height="292" rx="10" class="pass" fill-opacity="0.16"/><rect x="796" y="478" width="76" height="292" rx="10" fill="none" class="rail-pass" stroke-width="3"/></g>
+  </g>
+  <text x="834" y="610" class="ink b" font-size="16" text-anchor="middle">tests</text>
+  <text x="834" y="629" class="mute" font-size="12" text-anchor="middle">a command</text>
+  <text x="834" y="644" class="mute" font-size="12" text-anchor="middle">run by</text>
+  <text x="834" y="659" class="mute" font-size="12" text-anchor="middle">the mod</text>
+  <circle cx="470" cy="452" r="6" class="stop rail" stroke-width="3"/>
+  <rect x="920" y="380" width="228" height="152" rx="12" class="box" stroke-width="1.5"/>
+  <rect x="920" y="380" width="228" height="152" rx="12" fill="none" class="rail-review" stroke-width="2"/>
+  <text x="940" y="410" class="review b" font-size="20">reviewers</text>
+  <text x="940" y="434" class="ink" font-size="15">read the result,</text>
+  <text x="940" y="456" class="ink" font-size="15">one angle each:</text>
+  <text x="940" y="478" class="mute" font-size="15">spec · correctness · tests</text>
+  <text x="940" y="504" class="mute mono" font-size="14">1-3 · fable · medium</text>
+  <g class="motion">
+    <circle cx="758" cy="294" r="2.5" class="mute" opacity="0"><animate attributeName="opacity" dur="55.2s" repeatCount="indefinite" keyTimes="0;0.0453;0.0507;0.0616;0.0652;0.1594;0.1648;0.1847;0.1884;0.2536;0.2591;0.2736;0.2772;0.3514;0.3569;0.3768;0.3804;0.4457;0.4511;0.4656;0.4692;0.5435;0.5489;0.5688;0.5725;0.6721;0.6775;0.6975;0.7011;1" values="0;0;1;1;0;0;1;1;0;0;1;1;0;0;1;1;0;0;1;1;0;0;1;1;0;0;1;1;0;0"/><animate attributeName="r" dur="55.2s" repeatCount="indefinite" keyTimes="0;0.0453;0.0562;0.067;0.1594;0.1702;0.1812;0.2536;0.2645;0.2753;0.3514;0.3623;0.3732;0.4457;0.4565;0.4674;0.5435;0.5543;0.5653;0.6721;0.683;0.6938;1" values="2.5;2.5;4;2.5;2.5;4;2.5;2.5;4;2.5;2.5;4;2.5;2.5;4;2.5;2.5;4;2.5;2.5;4;2.5;2.5"/></circle>
+    <circle cx="770" cy="294" r="2.5" class="mute" opacity="0"><animate attributeName="opacity" dur="55.2s" repeatCount="indefinite" keyTimes="0;0.0453;0.0507;0.0616;0.0652;0.1594;0.1648;0.1847;0.1884;0.2536;0.2591;0.2736;0.2772;0.3514;0.3569;0.3768;0.3804;0.4457;0.4511;0.4656;0.4692;0.5435;0.5489;0.5688;0.5725;0.6721;0.6775;0.6975;0.7011;1" values="0;0;1;1;0;0;1;1;0;0;1;1;0;0;1;1;0;0;1;1;0;0;1;1;0;0;1;1;0;0"/><animate attributeName="r" dur="55.2s" repeatCount="indefinite" keyTimes="0;0.1631;0.1739;0.1847;0.2572;0.2681;0.279;0.3551;0.3659;0.3768;0.4492;0.4602;0.471;0.5471;0.558;0.5688;0.6757;0.6866;0.6975;1" values="2.5;2.5;4;2.5;2.5;4;2.5;2.5;4;2.5;2.5;4;2.5;2.5;4;2.5;2.5;4;2.5;2.5"/></circle>
+    <circle cx="782" cy="294" r="2.5" class="mute" opacity="0"><animate attributeName="opacity" dur="55.2s" repeatCount="indefinite" keyTimes="0;0.0453;0.0507;0.0616;0.0652;0.1594;0.1648;0.1847;0.1884;0.2536;0.2591;0.2736;0.2772;0.3514;0.3569;0.3768;0.3804;0.4457;0.4511;0.4656;0.4692;0.5435;0.5489;0.5688;0.5725;0.6721;0.6775;0.6975;0.7011;1" values="0;0;1;1;0;0;1;1;0;0;1;1;0;0;1;1;0;0;1;1;0;0;1;1;0;0;1;1;0;0"/><animate attributeName="r" dur="55.2s" repeatCount="indefinite" keyTimes="0;0.1667;0.1775;0.1884;0.2608;0.2717;0.2826;0.3587;0.3696;0.3804;0.4529;0.4637;0.4747;0.5507;0.5616;0.5725;0.6793;0.6902;0.7011;1" values="2.5;2.5;4;2.5;2.5;4;2.5;2.5;4;2.5;2.5;4;2.5;2.5;4;2.5;2.5;4;2.5;2.5"/></circle>
+    <circle cx="1096" cy="404" r="2.5" class="mute" opacity="0"><animate attributeName="opacity" dur="55.2s" repeatCount="indefinite" keyTimes="0;0.6014;0.6069;0.6341;0.6377;1" values="0;0;1;1;0;0"/><animate attributeName="r" dur="55.2s" repeatCount="indefinite" keyTimes="0;0.6014;0.6123;0.6232;1" values="2.5;2.5;4;2.5;2.5"/></circle>
+    <circle cx="1108" cy="404" r="2.5" class="mute" opacity="0"><animate attributeName="opacity" dur="55.2s" repeatCount="indefinite" keyTimes="0;0.6014;0.6069;0.6341;0.6377;1" values="0;0;1;1;0;0"/><animate attributeName="r" dur="55.2s" repeatCount="indefinite" keyTimes="0;0.6051;0.6159;0.6268;1" values="2.5;2.5;4;2.5;2.5"/></circle>
+    <circle cx="1120" cy="404" r="2.5" class="mute" opacity="0"><animate attributeName="opacity" dur="55.2s" repeatCount="indefinite" keyTimes="0;0.6014;0.6069;0.6341;0.6377;1" values="0;0;1;1;0;0"/><animate attributeName="r" dur="55.2s" repeatCount="indefinite" keyTimes="0;0.6087;0.6196;0.6304;1" values="2.5;2.5;4;2.5;2.5"/></circle>
+    <g opacity="0" transform="translate(710 295)"><animate attributeName="opacity" dur="55.2s" repeatCount="indefinite" keyTimes="0;0.2772;0.2826;0.3315;0.3369;1" values="0;0;1;1;0;0"/><rect x="-84" y="-13" width="168" height="26" rx="13" class="test"/><text y="5" class="on mono b" font-size="14" text-anchor="middle">the test is wrong</text></g>
+    <g opacity="0" transform="translate(710 295)"><animate attributeName="opacity" dur="55.2s" repeatCount="indefinite" keyTimes="0;0.4692;0.4747;0.5236;0.529;1" values="0;0;1;1;0;0"/><rect x="-84" y="-13" width="168" height="26" rx="13" class="impl"/><text y="5" class="on mono b" font-size="14" text-anchor="middle">the code is wrong</text></g>
+    <g opacity="0" transform="translate(735 295)"><animate attributeName="opacity" dur="55.2s" repeatCount="indefinite" keyTimes="0;0.7011;0.7065;0.7554;0.7609;1" values="0;0;1;1;0;0"/><rect x="-38" y="-13" width="76" height="26" rx="13" class="review"/><text y="5" class="on mono b" font-size="14" text-anchor="middle">to fix</text></g>
+  </g>
+  <g class="still">
+    <g transform="translate(420 605)"><rect x="-22" y="-13" width="44" height="26" rx="13" class="fail"/><text y="5" class="on mono b" font-size="14" text-anchor="middle">T3</text></g>
+    <g transform="translate(380 236)"><rect x="-15" y="-13" width="30" height="26" rx="13" class="warn"/><text y="5" class="on mono b" font-size="14" text-anchor="middle">?</text></g>
+    <g transform="translate(710 295)"><rect x="-84" y="-13" width="168" height="26" rx="13" class="impl"/><text y="5" class="on mono b" font-size="14" text-anchor="middle">the code is wrong</text></g>
+  </g>
+  <rect x="32" y="932" width="1136" height="264" rx="12" class="panel" stroke-width="1.5"/>
+  <text x="52" y="964" class="mute b" font-size="13" letter-spacing="1.5">THE BAND ABOVE THE PROMPT</text>
+  <text x="1148" y="964" class="mute" font-size="14" text-anchor="end">who you are talking to and on what · where the work stands</text>
+  <path d="M52 978 H1148" class="rule" stroke-width="1"/>
+  <rect x="52" y="992" width="75.6" height="22" rx="4" class="design"/>
+  <text x="89.80000000000001" y="1008" class="on mono b" font-size="14" text-anchor="middle">ATELIER</text>
+  <text x="144.4" y="1008" class="mono" font-size="14" xml:space="preserve"><tspan class="ink b">design lead</tspan><tspan class="mute"> · </tspan><tspan class="ink">#123 Retry policy for the HTTP client</tspan></text>
+  <text x="52" y="1036" class="mono" font-size="12" xml:space="preserve"><tspan class="pass">✓ design</tspan><tspan class="mute"> ─ </tspan><tspan class="design b">● build</tspan><tspan class="mute"> ─ ○ tests ─ ○ review ─ ○ done</tspan><tspan class="warn">   ↺ tests sent back to build, round 2 of 3   </tspan></text>
+  <g><path d="M731.29 1027.43 H735.91 L733.51 1036 H728.89 Z" class="pass"/><path d="M738.49 1027.43 H743.11 L740.71 1036 H736.09 Z" class="pass"/><path d="M745.69 1027.43 H750.31 L747.91 1036 H743.29 Z" class="pass"/><path d="M752.89 1027.43 H757.51 L755.11 1036 H750.49 Z" class="rail-mute" fill="none" stroke-width="1" stroke-linejoin="round"/><path d="M760.09 1027.43 H764.71 L762.31 1036 H757.69 Z" class="rail-mute" fill="none" stroke-width="1" stroke-linejoin="round"/><path d="M767.29 1027.43 H771.91 L769.51 1036 H764.89 Z" class="rail-mute" fill="none" stroke-width="1" stroke-linejoin="round"/><path d="M774.49 1027.43 H779.11 L776.71 1036 H772.09 Z" class="rail-mute" fill="none" stroke-width="1" stroke-linejoin="round"/><path d="M781.69 1027.43 H786.31 L783.91 1036 H779.29 Z" class="rail-mute" fill="none" stroke-width="1" stroke-linejoin="round"/><path d="M788.89 1027.43 H793.51 L791.11 1036 H786.49 Z" class="rail-mute" fill="none" stroke-width="1" stroke-linejoin="round"/><path d="M796.09 1027.43 H800.71 L798.31 1036 H793.69 Z" class="rail-mute" fill="none" stroke-width="1" stroke-linejoin="round"/></g>
+  <text x="800.8" y="1036" class="mono" font-size="12" xml:space="preserve"><tspan class="ink"> 2/7 green</tspan><tspan class="mute"> · </tspan><tspan class="fail">2 failing</tspan><tspan class="mute"> · </tspan><tspan class="warn b">1 question for you</tspan></text>
+  <text x="52" y="1072" class="mute b" font-size="13" letter-spacing="1.5">THE BOARD</text>
+  <text x="1148" y="1072" class="mute" font-size="14" text-anchor="end"><tspan class="mono ink">/atelier board</tspan> opens it in the browser: one column per state, a card per task</text>
+  <path d="M52 1086 H1148" class="rule" stroke-width="1"/>
+  <rect x="52" y="1098" width="172.67" height="82" rx="8" class="stop"/>
+  <text x="64" y="1122" class="ink b" font-size="14">Backlog</text>
+  <rect x="64" y="1136" width="46" height="28" rx="6" class="pill " stroke-width="1.5"/>
+  <text x="87" y="1155" class="ink mono" font-size="14" text-anchor="middle">T7</text>
+  <rect x="236.67" y="1098" width="172.67" height="82" rx="8" class="stop"/>
+  <text x="248.67" y="1122" class="ink b" font-size="14">In progress</text>
+  <rect x="248.67" y="1136" width="46" height="28" rx="6" class="pill " stroke-width="1.5"/>
+  <text x="271.66999999999996" y="1155" class="ink mono" font-size="14" text-anchor="middle">T6</text>
+  <rect x="421.33" y="1098" width="172.67" height="82" rx="8" class="stop"/>
+  <text x="433.33" y="1122" class="ink b" font-size="14">Ready to test</text>
+  <rect x="433.33" y="1136" width="46" height="28" rx="6" fill="none" class="rail" stroke-width="1.2" stroke-dasharray="3 4" opacity="0.6"/>
+  <rect x="606" y="1098" width="172.67" height="82" rx="8" class="stop"/>
+  <text x="618" y="1122" class="ink b" font-size="14">Failing</text>
+  <rect x="618" y="1136" width="46" height="28" rx="6" class="pill rail-fail" stroke-width="1.5"/>
+  <text x="641" y="1155" class="ink mono" font-size="14" text-anchor="middle">T3</text>
+  <rect x="672" y="1136" width="46" height="28" rx="6" class="pill rail-fail" stroke-width="1.5"/>
+  <text x="695" y="1155" class="ink mono" font-size="14" text-anchor="middle">T4</text>
+  <rect x="790.67" y="1098" width="172.67" height="82" rx="8" class="stop"/>
+  <text x="802.67" y="1122" class="ink b" font-size="14">Passing</text>
+  <rect x="802.67" y="1136" width="46" height="28" rx="6" class="pill rail-pass" stroke-width="1.5"/>
+  <text x="825.67" y="1155" class="ink mono" font-size="14" text-anchor="middle">T1</text>
+  <rect x="856.67" y="1136" width="46" height="28" rx="6" class="pill rail-pass" stroke-width="1.5"/>
+  <text x="879.67" y="1155" class="ink mono" font-size="14" text-anchor="middle">T2</text>
+  <rect x="975.33" y="1098" width="172.67" height="82" rx="8" class="stop"/>
+  <text x="987.33" y="1122" class="ink b" font-size="14">Blocked</text>
+  <rect x="987.33" y="1136" width="46" height="28" rx="6" class="pill rail-warn" stroke-width="1.5"/>
+  <text x="1010.33" y="1155" class="ink mono" font-size="14" text-anchor="middle">T5</text>
+  <text x="48" y="1228" class="mute" font-size="14">The teams are kept apart by hooks, not by their prompts alone: no agent of a run can message or start another, and no team of a run can write a path another team owns.</text>
+</svg>
