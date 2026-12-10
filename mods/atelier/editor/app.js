@@ -50,6 +50,7 @@ export const WORKTREE_FIELDS = [
   { key: 'setup', label: 'Setup of a new worktree', kind: 'text', field: 'setup', placeholder: 'npm ci', hint: 'Run once in a new worktree. When it fails, the run does not start.' },
   { key: 'teardown', label: 'Teardown, before a drop', kind: 'text', field: 'teardown', placeholder: 'nothing', hint: 'Run in the worktree before /atelier drop removes it.' },
   { key: 'timeout_seconds', label: 'Wait for a worktree command, seconds', kind: 'number', field: 'timeoutSeconds', lo: 1, hi: 600, hint: 'How long each of the commands above may run, git worktree add included.' },
+  { key: 'ignore', label: 'Kept out of the layers’ commits', kind: 'list', field: 'ignore', placeholder: '*.log, coverage/', hint: 'Gitignore patterns, separated by commas, beside atelier’s own (__pycache__/, node_modules/, .DS_Store and the like). Git ignores them in every worktree, through .git/info/exclude; a file the project tracks stays tracked.' },
 ]
 /** The names atelier's own agents go by: no team takes them. */
 export const TAKEN = ['lead', 'orchestrator', 'critic', 'implementer', 'tester', 'reviewer']
@@ -2289,6 +2290,7 @@ class App extends Component {
           const f = F(['worktree', w.key], (eff.worktree || {})[w.field])
           if (w.kind === 'number') return numField('wt-' + w.key, w.label, f, w.lo, w.hi, w.hint)
           if (w.kind === 'text') return textField('wt-' + w.key, w.label, f, { mono: true, placeholder: w.placeholder, hint: w.hint })
+          if (w.kind === 'list') return listField('wt-' + w.key, w.label, f, w.placeholder, w.hint)
           const isOn = f.value !== false
           return html`<div class="lbl wide">
             <span class="lblrow"><span>Worktrees</span>${markOf(f, 'the worktrees switch')}</span>

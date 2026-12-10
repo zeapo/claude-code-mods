@@ -3,7 +3,7 @@ import type { Hook, Register } from 'claude-code'
 
 import type { Focus, Layer, Pass, Phase, Run, SendsBack, Side, StageDef, Task, Worker } from '../types'
 import { ago, belowOf, columnOf, renderBoard, returnLine, returnOf, stepOf, stepsOf } from './board'
-import { GLOBAL_TEMPLATE, portable, DEFAULT_CONFIG, agentName, commandsOf, leadTeamsOf, parseConfig, runStagesOf, taskTeamsOf, teamsAt, template, testCommandsOf, writes } from './config'
+import { GLOBAL_TEMPLATE, JUNK, portable, DEFAULT_CONFIG, agentName, commandsOf, leadTeamsOf, parseConfig, runStagesOf, taskTeamsOf, teamsAt, template, testCommandsOf, writes } from './config'
 import type { Angle, Config, Team } from './config'
 import { detect, isRead, isSkipped } from './detect'
 import { parseDiff } from './diff'
@@ -887,6 +887,52 @@ const ignore = async ($: Api, lines: readonly string[]): Promise<void> => {
   }
 }
 
+// The lines around atelier's block in the repository's info/exclude: what is
+// between them is atelier's, rewritten whole; every other line is the person's.
+const EXCLUDE_BEGIN = '# >>> atelier: kept out of the layers\' commits; rewritten by atelier >>>'
+const EXCLUDE_END = '# <<< atelier <<<'
+
+/**
+ * Has git itself ignore JUNK and worktree.ignore in every worktree of the
+ * repository, through a block of its info/exclude (shared by the worktrees,
+ * and no file of the project): the commit at a run's end, the board's
+ * Changes and the check before a drop then all leave them out alike. The
+ * block is written where there is none and rewritten when the list changed;
+ * a file git cannot read leaves it as it is. Nothing with worktrees off.
+ */
+const excludeJunk = async ($: Api, folder = ''): Promise<void> => {
+  if (!config.worktree.enabled) {
+    return
+  }
+
+  const found = await git($, ['rev-parse', '--path-format=absolute', '--git-path', 'info/exclude'], folder)
+  const path = found.stdout.trim()
+
+  if (found.exitCode !== 0 || !path.startsWith('/')) {
+    return
+  }
+
+  // Missing is empty; any other failure to read would lose the person's lines.
+  const now = await $.fs.read(path).catch((error: unknown) => (String(error).includes('ENOENT') ? '' : null))
+
+  if (now === null) {
+    return
+  }
+
+  const block = [EXCLUDE_BEGIN, ...new Set([...JUNK, ...config.worktree.ignore]), EXCLUDE_END]
+  const lines = now.split('\n')
+  const end = lines.findIndex(line => line.trimEnd() === EXCLUDE_END)
+  const begin = end < 0 ? -1 : lines.slice(0, end).map(line => line.trimEnd()).lastIndexOf(EXCLUDE_BEGIN)
+  const next =
+    begin < 0
+      ? now + (now === '' || now.endsWith('\n') ? '' : '\n') + block.join('\n') + '\n'
+      : [...lines.slice(0, begin), ...block, ...lines.slice(end + 1)].join('\n')
+
+  if (next !== now) {
+    await $.fs.write(path, next).catch(() => undefined)
+  }
+}
+
 /**
  * Where a run starting now works: a layer of the stack, new or worked in
  * again, or none (the session's folder), and what the lead should know of
@@ -944,6 +990,8 @@ const placeRun = async ($: Api, asked: { on: string; layer: string }, runId: str
       return 'The worktree of layer ' + layer.name + ' at ' + layer.path + ' is gone. /atelier drop ' + layer.name + ' takes the layer out of the stack.'
     }
 
+    await excludeJunk($, layer.path)
+
     const left = await uncommitted($, layer.path)
 
     return {
@@ -992,6 +1040,9 @@ const placeRun = async ($: Api, asked: { on: string; layer: string }, runId: str
   const branch = config.worktree.branch.replaceAll('{name}', name)
   let path = dir + '/' + name
   const place: HookPlace = { layer: name, branch, base, worktree: path, run: runId, root }
+
+  // Before the worktree is there: the exclude is the repository's, and the setup may make junk too.
+  await excludeJunk($)
 
   if (config.worktree.create === '') {
     // Worktrees atelier makes under .atelier/ are no part of the project's history.
@@ -1074,6 +1125,9 @@ const placeRun = async ($: Api, asked: { on: string; layer: string }, runId: str
  * with a line that names the run.
  */
 const commitRun = async ($: Api, run: Run, layer: Layer): Promise<Committed> => {
+  // Brought up to date first: the config may have changed since the layer was made.
+  await excludeJunk($, run.cwd)
+
   const added = await git($, ['add', '-A', '--', ':/', ':(exclude)' + RUNS], run.cwd, 120_000)
 
   if (added.exitCode !== 0) {
@@ -2830,6 +2884,9 @@ export const register: Register = on => {
       }
 
       if (!isForced) {
+        // What the tests left there (caches and the like) is no change to keep.
+        await excludeJunk($, layer.path)
+
         const left = await uncommitted($, layer.path)
 
         if (left === null || left > 0) {

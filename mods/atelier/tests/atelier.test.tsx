@@ -4,7 +4,7 @@ import type { Engine, Plugin, TestBody } from 'claude-code/testing'
 import type { On } from 'claude-code'
 
 import { columnOf, renderBoard } from '../hooks/board'
-import { DEFAULT_CONFIG, GLOBAL_TEMPLATE, portable, TEMPLATE, agentName, parseConfig, runStagesOf, teamsAt, template } from '../hooks/config'
+import { DEFAULT_CONFIG, GLOBAL_TEMPLATE, JUNK, portable, TEMPLATE, agentName, parseConfig, runStagesOf, teamsAt, template } from '../hooks/config'
 import { detect } from '../hooks/detect'
 import { parseDiff } from '../hooks/diff'
 import { globToRegExp, ownerOf, relativeTo } from '../hooks/globs'
@@ -111,6 +111,11 @@ const gitOf = (repo: Repo, args: readonly string[], folder: string, held: readon
 
   if (verb === 'rev-parse' && rest[0] === '--show-prefix') {
     return said(0, repo.prefix + '\n')
+  }
+
+  // The repository's own files, whichever worktree asks: its info/exclude is shared.
+  if (verb === 'rev-parse' && rest.includes('--git-path')) {
+    return said(0, '/proj/.git/' + String(rest.at(-1)) + '\n')
   }
 
   if (verb === 'symbolic-ref') {
@@ -2612,6 +2617,53 @@ test('/atelier drop removes a layer\'s worktree and keeps its branch, and refuse
   expect((await $.command.run(command('nope'))).text?.includes('  drop    drop <layer> removes the worktree of a layer of the stack')).toBe(true)
 })
 
+test('git ignores the junk a run leaves in its layer through a block of info/exclude, which keeps the person\'s lines and is never written twice', async ($, on) => {
+  const own = '# the person\'s own\n*.local\n'
+  const engine = world(on, {
+    '.atelier/atelier.yml': 'stages: [design, build]\nworktree: { ignore: ["*.log", "__pycache__/"] }',
+    '.atelier/specs/retry.md': '# Retry',
+    '.git/info/exclude': own,
+  })
+  const path = '/proj/.atelier/worktrees/retry'
+  const asked = 'rev-parse --path-format=absolute --git-path info/exclude'
+  const block = (...more: string[]) =>
+    ['# >>> atelier: kept out of the layers\' commits; rewritten by atelier >>>', ...JUNK, ...more, '# <<< atelier <<<'].join('\n') + '\n'
+  const built = async () => {
+    await engine.settle()
+    await $.agent.report(report(engine.agents('atelier:orchestrator-build').at(-1)?.agentId ?? '', 'atelier:orchestrator-build', 'Built.'))
+    await engine.settle()
+    expect(runOf(engine).phase).toBe('done')
+  }
+
+  engine.setRepo()
+  await $.session.start(SESSION)
+  await $.command.run(command('on'))
+
+  // Written as the layer is made, after the person's lines: the junk, then what ignore adds, each once.
+  await $.tool.run(starting(TASKS))
+  expect(engine.files.get('.git/info/exclude')).toBe(own + block('*.log'))
+  expect(engine.gits.indexOf(asked)).toBeLessThan(engine.gits.findIndex(line => line.startsWith('worktree add')))
+
+  // Brought up to date in the worktree before the commit at the run's end.
+  await built()
+  expect(engine.gits.lastIndexOf(path + ': ' + asked)).toBeLessThan(engine.gits.indexOf(path + ': add -A -- :/ :(exclude).atelier/runs'))
+  expect(engine.files.get('.git/info/exclude')).toBe(own + block('*.log'))
+
+  // The person adds a line; a run in the layer again, under a list that changed: the block is rewritten in its place, the rest kept.
+  engine.files.set('.git/info/exclude', engine.files.get('.git/info/exclude') + '*.bak\n')
+  engine.files.set('.atelier/atelier.yml', 'stages: [design, build]\nworktree: { ignore: ["*.log", coverage/] }')
+  await $.tool.run(starting(TASKS, { layer: 'retry' }))
+  await built()
+  expect(engine.files.get('.git/info/exclude')).toBe(own + block('*.log', 'coverage/') + '*.bak\n')
+
+  // A drop brings it up to date too, before it looks for uncommitted changes.
+  const before = engine.gits.length
+
+  expect((await $.command.run(command('drop retry'))).text).toBe('Layer retry is dropped: its worktree at ' + path + ' is removed, and its branch atelier/retry is kept.')
+  expect(engine.gits.slice(before).filter(line => line.startsWith(path + ': ')).slice(0, 2)).toEqual([path + ': ' + asked, path + ': status --porcelain'])
+  expect(engine.files.get('.git/info/exclude')?.split('# <<< atelier <<<').length).toBe(2)
+})
+
 test('a session in a subfolder of the repository works in that subfolder of the worktree, which git spells its own way', async ($, on) => {
   const engine = world(on, { '.atelier/atelier.yml': 'stages: [design, build]', '.atelier/specs/retry.md': '# Retry' })
   const repo = engine.setRepo()
@@ -2662,6 +2714,7 @@ test('outside git, or with worktree.enabled false, a run works in the session\'s
   await engine.settle()
   expect(engine.prompts.at(-1)?.includes('Layer ')).toBe(false)
   expect(engine.gits.some(line => /^(worktree|commit|add)/.test(line))).toBe(false)
+  expect(engine.files.has('.git/info/exclude')).toBe(false)
 })
 
 test('worktree.enabled false: a run in a repository works in the session\'s folder, and the lead is told of no stack', async ($, on) => {
@@ -2676,6 +2729,8 @@ test('worktree.enabled false: a run in a repository works in the session\'s fold
   expect(runOf(engine).cwd).toBe('')
   expect(engine.agent('build orchestrator')?.cwd).toBe('')
   expect(engine.gits.some(line => line.startsWith('worktree'))).toBe(false)
+  // Nor does atelier write in the repository's info/exclude.
+  expect(engine.files.has('.git/info/exclude')).toBe(false)
 })
 
 test('a run 0.2.0 stored, with no layer and no stack, still loads, and the next run makes the first layer', async ($, on) => {

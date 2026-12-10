@@ -56,6 +56,8 @@ export type Worktree = {
   teardown: string
   /** How long each of those commands, and git worktree add, may take. */
   timeoutSeconds: number
+  /** Gitignore patterns git ignores in the layers, beside JUNK: kept out of their commits. */
+  ignore: string[]
 }
 
 export type Config = {
@@ -113,7 +115,32 @@ const WORKTREE: Worktree = {
   setup: '',
   teardown: '',
   timeoutSeconds: 600,
+  ignore: [],
 }
+
+/**
+ * What no layer's commit should hold, whatever the project's .gitignore says:
+ * caches, virtualenvs, dependencies, editor and merge leftovers. A run's
+ * tests make them (Python's __pycache__ above all) after the build, and no
+ * team may add a .gitignore. Build outputs are left out: some projects commit
+ * them.
+ */
+export const JUNK = [
+  '__pycache__/',
+  '*.py[cod]',
+  '.pytest_cache/',
+  '.mypy_cache/',
+  '.ruff_cache/',
+  '.tox/',
+  '.venv/',
+  'node_modules/',
+  '.DS_Store',
+  'Thumbs.db',
+  '*.swp',
+  '*~',
+  '*.orig',
+  '*.rej',
+]
 
 /**
  * One of the four stages the mod ships, as a name alone gives it, in a
@@ -286,7 +313,7 @@ const HANDED_DOWN = ['model', 'effort', 'permission_mode', 'min', 'max', 'tools'
 const TEAM_KEYS = [...SOLO_KEYS, 'stage', 'extends', 'description', 'min', 'max', 'paths', 'test', 'angles', 'tools', 'disallowed_tools', 'claude_md']
 const TAKEN = ['lead', 'orchestrator', 'critic', 'implementer', 'tester', 'reviewer']
 const MOST_AGENTS = 8
-const WORKTREE_KEYS = ['enabled', 'dir', 'branch', 'create', 'setup', 'teardown', 'timeout_seconds']
+const WORKTREE_KEYS = ['enabled', 'dir', 'branch', 'create', 'setup', 'teardown', 'timeout_seconds', 'ignore']
 const NO_TASK_COMMAND = ' is no longer used: the tests stage runs the whole suite'
 
 type Fields = Record<string, unknown>
@@ -826,6 +853,14 @@ export const parseConfig = (text: string, base: Config = DEFAULT_CONFIG): { conf
     problems.push('worktree.branch must hold {name}, the layer\'s name: each layer has a branch of its own')
   }
 
+  // One gitignore line each: a comment would do nothing, and a second line would be read as a pattern of its own.
+  const treeIgnore = listAt(tree, 'ignore', 'worktree', base.worktree.ignore)
+  const notPatterns = treeIgnore.filter(pattern => pattern.startsWith('#') || /[\r\n]/.test(pattern))
+
+  if (notPatterns.length > 0) {
+    problems.push('worktree.ignore holds one gitignore pattern per item, on one line and not a comment: ' + notPatterns.map(pattern => JSON.stringify(pattern)).join(', ') + ' left out')
+  }
+
   if (typeof test.task_command === 'string' && test.task_command.trim() !== '') {
     problems.push('test.task_command' + NO_TASK_COMMAND)
   }
@@ -912,6 +947,7 @@ export const parseConfig = (text: string, base: Config = DEFAULT_CONFIG): { conf
       teardown: textAt(tree, 'teardown', 'worktree', base.worktree.teardown),
       // $.process.run waits ten minutes at most.
       timeoutSeconds: numberAt(tree, 'timeout_seconds', 'worktree', base.worktree.timeoutSeconds, 1, 600),
+      ignore: treeIgnore.filter(pattern => !notPatterns.includes(pattern)),
     },
   }
 
@@ -1000,11 +1036,16 @@ export const template = (toolchains: readonly Toolchain[] = []): string => {
     '  setup: ""                  # run in a new worktree, before the first stage',
     '  teardown: ""               # run in a worktree before /atelier drop removes it',
     '  timeout_seconds: ' + DEFAULT_CONFIG.worktree.timeoutSeconds + '       # for each of those commands; ten minutes at most',
+    '  ignore: []                 # gitignore patterns kept out of the layers\' commits, beside atelier\'s own',
     '  # They run through sh -c and are given ATELIER_LAYER, ATELIER_BRANCH, ATELIER_BASE',
     '  # (the ref the layer starts from), ATELIER_WORKTREE, ATELIER_RUN and ATELIER_ROOT.',
     '  # create runs from the project\'s root, and atelier finds the worktree it made',
     '  # by its branch. With Worktrunk:',
     '  # create: wt switch --create "$ATELIER_BRANCH" --base "$ATELIER_BASE" --no-cd --yes',
+    '  # Kept out of the layers\' commits by git itself, in every worktree of the',
+    '  # repository: __pycache__/, *.py[cod], node_modules/, .DS_Store and the like,',
+    '  # then the patterns of ignore. atelier keeps them in a block of .git/info/exclude',
+    '  # and adds no file to the project; a file the project already tracks stays tracked.',
     '',
     '# What every stage\'s orchestrator has, unless the stage sets its own.',
     'orchestrator:',
@@ -1255,6 +1296,7 @@ export const portable = (config: Config): string | null => {
       .filter(key => config.worktree[key] !== usualTree[key])
       .map(key => '  ' + key + ': ' + JSON.stringify(config.worktree[key])),
     ...differing([['timeout_seconds', config.worktree.timeoutSeconds, usualTree.timeoutSeconds]], '  '),
+    ...(JSON.stringify(config.worktree.ignore) === JSON.stringify(usualTree.ignore) ? [] : ['  ignore: ' + JSON.stringify(config.worktree.ignore)]),
   ]
   // The whole list, once it differs: a pipeline is not laid over another stage by stage.
   const stages =

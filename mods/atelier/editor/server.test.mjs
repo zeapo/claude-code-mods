@@ -300,12 +300,13 @@ test('the worktree keys are shown as the file sets them, and saved so that they 
     setup: 'npm ci',
     teardown: 'rm -rf node_modules',
     timeout_seconds: 300,
+    ignore: ['*.log', 'coverage/'],
   }
   const saved = await ask('PUT', '/api/config', { body: { id: 'global:trees', raw: { worktree } } })
 
   assert.equal(saved.status, 200)
   assert.deepEqual(saved.json.problems ?? [], [])
-  assert.deepEqual(saved.json.effective.worktree, { enabled: false, dir: '../trees', branch: 'feature/{name}', create: worktree.create, setup: 'npm ci', teardown: 'rm -rf node_modules', timeoutSeconds: 300 })
+  assert.deepEqual(saved.json.effective.worktree, { enabled: false, dir: '../trees', branch: 'feature/{name}', create: worktree.create, setup: 'npm ci', teardown: 'rm -rf node_modules', timeoutSeconds: 300, ignore: ['*.log', 'coverage/'] })
 
   const written = await readFile(join(globals, 'trees.yml'), 'utf8')
 

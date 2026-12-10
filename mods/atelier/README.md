@@ -256,6 +256,7 @@ key or value the mod cannot read is named by `/atelier status`.
 | `worktree.setup` | empty | A command run once in a new worktree |
 | `worktree.teardown` | empty | A command run in a worktree before `/atelier drop` removes it |
 | `worktree.timeout_seconds` | `600` | How long each of those commands, and `git worktree add`, may run; ten minutes at most |
+| `worktree.ignore` | empty | Gitignore patterns kept out of the layers' commits, beside the mod's own list (see [Worktrees and the stack](#worktrees-and-the-stack)). A comment or a pattern over two lines is named and left out |
 | `stages` | `design`, `build`, `tests`, `review` | The stages a run goes through, in order; see **Stages** below |
 | `teams.<name>` | | One team; see below |
 
@@ -452,6 +453,20 @@ is one layer of the session's stack: one branch and one worktree.
   file. A run that stops commits nothing, and its
   work stays in the worktree. So does the work of a commit that fails, and the
   run's last message carries what git said.
+- What a run's tests or tools leave behind is kept out of that commit by git
+  itself, whatever the project's `.gitignore` says: `__pycache__/`,
+  `*.py[cod]`, `.pytest_cache/`, `.mypy_cache/`, `.ruff_cache/`, `.tox/`,
+  `.venv/`, `node_modules/`, `.DS_Store`, `Thumbs.db`, `*.swp`, `*~`,
+  `*.orig` and `*.rej`, then the patterns of `worktree.ignore`. Build outputs
+  such as `dist/` are not on the list, as some projects commit them. The mod
+  keeps them in a block of the repository's `.git/info/exclude`, between two
+  lines that name atelier, which every worktree of the repository reads; it
+  writes the block when a layer is made or worked in again, before the commit
+  and before a drop, rewrites it when the list changes, and leaves your own
+  lines there as they are. No file is added to the project, and the board's
+  Changes and the check before `/atelier drop` leave these files out too. A
+  file the project already tracks stays tracked: ignore rules do not untrack
+  files. Nothing is written outside git or with `worktree.enabled: false`.
 - The mod never pushes, opens a pull request or rebases. The lead does so when
   you ask: a rebase is done in the layer's worktree, by the lead or by a run in
   that layer. Nothing watches for conflicts between layers.

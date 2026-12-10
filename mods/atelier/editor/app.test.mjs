@@ -559,15 +559,15 @@ test('orchestrators: skills as the page writes them, at the top and on a stage, 
 })
 
 test('worktrees: each key as the lead\'s Settings write it, read back by atelier, and the defaults again once unset', () => {
-  assert.deepEqual(A.WORKTREE_FIELDS.map((w) => w.key), ['enabled', 'dir', 'branch', 'create', 'setup', 'teardown', 'timeout_seconds'])
+  assert.deepEqual(A.WORKTREE_FIELDS.map((w) => w.key), ['enabled', 'dir', 'branch', 'create', 'setup', 'teardown', 'timeout_seconds', 'ignore'])
   // each field reads the effective value atelier holds under its key
   for (const w of A.WORKTREE_FIELDS) assert.notEqual(DEFAULT_CONFIG.worktree[w.field], undefined, w.key)
-  const sample = { enabled: false, dir: '../trees', branch: 'wip/{name}', create: 'wt switch --create "$ATELIER_BRANCH" --base "$ATELIER_BASE" --no-cd --yes', setup: 'npm ci && cp ../.env .', teardown: 'make clean', timeout_seconds: 90 }
+  const sample = { enabled: false, dir: '../trees', branch: 'wip/{name}', create: 'wt switch --create "$ATELIER_BRANCH" --base "$ATELIER_BASE" --no-cd --yes', setup: 'npm ci && cp ../.env .', teardown: 'make clean', timeout_seconds: 90, ignore: A.splitList('*.log, coverage/') }
   let raw = {}
   for (const w of A.WORKTREE_FIELDS) raw = A.setIn(raw, ['worktree', w.key], sample[w.key])
   const { config, problems } = parseConfig(yamlOf(raw), DEFAULT_CONFIG)
   assert.deepEqual(problems, [], yamlOf(raw))
-  for (const w of A.WORKTREE_FIELDS) assert.equal(config.worktree[w.field], sample[w.key], w.key)
+  for (const w of A.WORKTREE_FIELDS) assert.deepEqual(config.worktree[w.field], sample[w.key], w.key)
   // what the page shows is what it wrote, and the YAML gives it back whole
   assert.deepEqual(load(yamlOf(raw)), raw)
   // a wrong kind is a problem, and the default stays

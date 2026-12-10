@@ -6,7 +6,7 @@ import { test } from 'node:test'
 
 import { dump } from '../hooks/vendor/js-yaml.mjs'
 
-import { DEFAULT_CONFIG, GLOBAL_TEMPLATE, TEMPLATE, leadStageOf, parseConfig, portable, runStagesOf, teamsAt, template, writes } from '../hooks/config.ts'
+import { DEFAULT_CONFIG, GLOBAL_TEMPLATE, JUNK, TEMPLATE, leadStageOf, parseConfig, portable, runStagesOf, teamsAt, template, writes } from '../hooks/config.ts'
 
 const read = (text, base) => parseConfig(text, base)
 const stagesOf = (text, base) => read(text, base).config.stages
@@ -542,17 +542,17 @@ test('max_runs: 3 by default, 1 to 8, a global laid over a project, in the templ
 })
 
 test('worktree: the defaults, every key, what is wrong, a global laid over a project, and the YAML read back', () => {
-  assert.deepEqual(DEFAULT_CONFIG.worktree, { enabled: true, dir: '.atelier/worktrees', branch: 'atelier/{name}', create: '', setup: '', teardown: '', timeoutSeconds: 600 })
+  assert.deepEqual(DEFAULT_CONFIG.worktree, { enabled: true, dir: '.atelier/worktrees', branch: 'atelier/{name}', create: '', setup: '', teardown: '', timeoutSeconds: 600, ignore: [] })
   assert.deepEqual(read('max_rounds: 3\n').config.worktree, DEFAULT_CONFIG.worktree)
 
   const create = 'wt switch --create "$ATELIER_BRANCH" --base "$ATELIER_BASE" --no-cd --yes'
-  const every = read(dump({ worktree: { enabled: false, dir: '../trees', branch: 'wip/{name}', create, setup: 'npm ci', teardown: 'make clean', timeout_seconds: 90 } }))
+  const every = read(dump({ worktree: { enabled: false, dir: '../trees', branch: 'wip/{name}', create, setup: 'npm ci', teardown: 'make clean', timeout_seconds: 90, ignore: ['*.log', 'coverage/'] } }))
 
   assert.deepEqual(every.problems, [])
-  assert.deepEqual(every.config.worktree, { enabled: false, dir: '../trees', branch: 'wip/{name}', create, setup: 'npm ci', teardown: 'make clean', timeoutSeconds: 90 })
+  assert.deepEqual(every.config.worktree, { enabled: false, dir: '../trees', branch: 'wip/{name}', create, setup: 'npm ci', teardown: 'make clean', timeoutSeconds: 90, ignore: ['*.log', 'coverage/'] })
 
   // A value of the wrong kind is a problem, and keeps the usual one.
-  const wrong = read('worktree: { enabled: yes, dir: "", branch: shared, setup: 3, timeout_seconds: 900, prune: true }\n')
+  const wrong = read('worktree: { enabled: yes, dir: "", branch: shared, setup: 3, timeout_seconds: 900, prune: true, ignore: "*.log" }\n')
 
   // An empty folder, or one branch for every layer, is refused too: the usual one stays.
   assert.deepEqual(wrong.config.worktree, DEFAULT_CONFIG.worktree)
@@ -560,21 +560,49 @@ test('worktree: the defaults, every key, what is wrong, a global laid over a pro
   assert.ok(wrong.problems.some(problem => problem.startsWith('worktree.setup')), wrong.problems.join('; '))
   assert.ok(wrong.problems.some(problem => problem.startsWith('worktree.timeout_seconds')), wrong.problems.join('; '))
   assert.ok(wrong.problems.some(problem => problem.includes('prune')), wrong.problems.join('; '))
+  assert.ok(wrong.problems.includes('worktree.ignore must be a list of texts'), wrong.problems.join('; '))
   assert.ok(wrong.problems.includes('worktree.dir must name a folder'))
   assert.ok(wrong.problems.includes('worktree.branch must hold {name}, the layer\'s name: each layer has a branch of its own'))
   assert.deepEqual(read('worktree: [a]\n').config.worktree, DEFAULT_CONFIG.worktree)
   assert.notDeepEqual(read('worktree: [a]\n').problems, [])
 
   // A global config sets what it names, and the rest is the project's.
-  const project = read('worktree: { setup: make deps, timeout_seconds: 120 }\n').config
+  const project = read('worktree: { setup: make deps, timeout_seconds: 120, ignore: [coverage/] }\n').config
   const laid = read('worktree: { create: ' + JSON.stringify(create) + ' }\n', project)
 
   assert.deepEqual(laid.problems, [])
-  assert.deepEqual(laid.config.worktree, { ...DEFAULT_CONFIG.worktree, create, setup: 'make deps', timeoutSeconds: 120 })
+  assert.deepEqual(laid.config.worktree, { ...DEFAULT_CONFIG.worktree, create, setup: 'make deps', timeoutSeconds: 120, ignore: ['coverage/'] })
+})
+
+test('worktree.ignore: gitignore patterns beside the built-in junk, one line each and no comment', () => {
+  // The built-in list: caches, virtualenvs, dependencies, editor and merge leftovers; no build output.
+  for (const pattern of ['__pycache__/', '*.py[cod]', '.pytest_cache/', '.mypy_cache/', '.ruff_cache/', '.tox/', '.venv/', 'node_modules/', '.DS_Store', 'Thumbs.db', '*.swp', '*~', '*.orig', '*.rej']) {
+    assert.ok(JUNK.includes(pattern), pattern)
+  }
+
+  for (const output of ['dist/', 'build/', 'target/']) {
+    assert.ok(!JUNK.includes(output), output)
+  }
+
+  // Trimmed, the empty ones dropped, the order kept.
+  const read1 = read('worktree:\n  ignore: [" *.log ", "", "!keep.log", "coverage/"]\n')
+
+  assert.deepEqual(read1.problems, [])
+  assert.deepEqual(read1.config.worktree.ignore, ['*.log', '!keep.log', 'coverage/'])
+
+  // A comment, or a pattern over two lines, is left out and named; the rest is kept.
+  const bad = read(dump({ worktree: { ignore: ['# mine', 'a\nb', '*.tmp'] } }))
+
+  assert.deepEqual(bad.config.worktree.ignore, ['*.tmp'])
+  assert.deepEqual(bad.problems, ['worktree.ignore holds one gitignore pattern per item, on one line and not a comment: "# mine", "a\\nb" left out'])
+
+  // Not a list: a problem, and the base's list stays.
+  assert.deepEqual(read('worktree: { ignore: { a: 1 } }\n').config.worktree.ignore, [])
+  assert.deepEqual(read('worktree: { ignore: [1, 2] }\n').problems, ['worktree.ignore must be a list of texts'])
 })
 
 test('worktree: the template documents each key and the Worktrunk example, and portable keeps what differs', () => {
-  for (const key of ['enabled: true', 'dir: .atelier/worktrees', 'branch: "atelier/{name}"', 'create: ""', 'setup: ""', 'teardown: ""', 'timeout_seconds: 600']) {
+  for (const key of ['enabled: true', 'dir: .atelier/worktrees', 'branch: "atelier/{name}"', 'create: ""', 'setup: ""', 'teardown: ""', 'timeout_seconds: 600', 'ignore: []']) {
     assert.match(TEMPLATE, new RegExp('\\n {2}' + key.replace(/[.*+?^${}()|[\]\\]/g, '\\$&') + '[ \\n]'), key)
   }
 
@@ -589,6 +617,7 @@ test('worktree: the template documents each key and the Worktrunk example, and p
     'worktree: { enabled: false }\n',
     'worktree: { create: "wt switch --create \\"$ATELIER_BRANCH\\" --base \\"$ATELIER_BASE\\" --no-cd --yes", setup: "npm ci && cp ../.env .", teardown: "rm -rf node_modules # gone" }\n',
     'worktree: { dir: "../trees: of the project", branch: "wip/{name}", timeout_seconds: 30 }\n',
+    'worktree: { ignore: ["*.log", "coverage/", "a: b", "!keep.log"] }\n',
   ]
 
   for (const text of cases) {
@@ -608,4 +637,6 @@ test('worktree: the template documents each key and the Worktrunk example, and p
 
   // Only the keys that differ are written.
   assert.match(portable(read('worktree: { enabled: false, dir: .atelier/worktrees }\n').config), /\nworktree:\n {2}enabled: false\n(?! {2}dir)/)
+  assert.match(portable(read('worktree: { ignore: ["*.log"] }\n').config), /\nworktree:\n {2}ignore: \["\*\.log"\]\n/)
+  assert.equal(portable(read('worktree: { ignore: [] }\n').config), null)
 })
