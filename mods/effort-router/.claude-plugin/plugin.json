@@ -1,6 +1,6 @@
 {
   "name": "effort-router",
-  "version": "0.5.1",
+  "version": "0.5.2",
   "description": "Classifies each message as discussion, design or implementation, sets the main loop's effort to match without changing its model, and hands implementation to an implementer agent on a second model.",
   "author": { "name": "Zenadi" },
   "license": "MIT",
@@ -68,7 +68,7 @@
     "delegate": {
       "type": "boolean",
       "title": "Delegate implementation",
-      "description": "On an implementation message, tell the main model to hand the code changes to the implementer agent. Off: only the effort changes.",
+      "description": "On an implementation message, tell the main model about the implementer agent and when handing it a change is worth it. Off: only the effort changes.",
       "default": true
     },
     "verbose": {
