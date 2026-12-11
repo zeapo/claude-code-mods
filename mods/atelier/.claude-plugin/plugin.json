@@ -1,6 +1,6 @@
 {
   "name": "atelier",
-  "version": "0.3.0",
+  "version": "0.6.0",
   "description": "A software factory in one session: the main loop is your design lead, critics challenge the design, and a run takes the spec through stages like a CI pipeline (build, tests, review), each able to send it back to an earlier one, with implementers and testers who cannot talk to each other, a git worktree and branch for each run, stacked on the one before, a live HTML board, a workflow editor and a per-project YAML for the stages and teams.",
   "author": {
     "name": "Zenadi"
