@@ -4,10 +4,10 @@ Mods for Claude Code. A mod is a plugin that changes how Claude Code behaves or 
 
 ## Mods
 
-| Mod | What it does |
-| --- | --- |
-| [effort-router](mods/effort-router/README.md) | Sets the effort level for each message: low for a question, xhigh for design work, high for implementation. Implementation is handed to a second agent on another model. |
-| [atelier](mods/atelier/README.md) | Builds a spec in the background with a small team of agents. Some write the code, others write the tests, then the tests run and reviewers read the result. |
+| Mod | What it does | |
+| --- | --- | --- |
+| [effort-router](mods/effort-router/README.md) | Sets the effort level for each message: low for a question, xhigh for design work, high for implementation. Implementation is handed to a second agent on another model. | <a href="mods/effort-router/README.md"><img src="mods/effort-router/assets/router.svg" alt="Diagram of effort-router" width="280"></a> |
+| [atelier](mods/atelier/README.md) | Builds a spec in the background with a small team of agents. Some write the code, others write the tests, then the tests run and reviewers read the result. | <a href="mods/atelier/README.md"><img src="mods/atelier/assets/atelier.svg" alt="Diagram of atelier" width="280"></a> |
 
 ## Install
 
