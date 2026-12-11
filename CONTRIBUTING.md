@@ -35,10 +35,10 @@ just check <name>   # validates the mod and the marketplace, then runs its tests
 ```
 
 Then give the mod its row in the table under [Mods](README.md#mods), and a
-`README.md` of its own in its folder with the same headings as the others
-(Install, How it works, Commands, What it shows, Options), leaving out any that
-do not apply. A diagram goes in the mod's `assets/` folder: the row shows it,
-and so does the mod's own page. A new mod also gets an entry in
+`README.md` of its own in its folder: what the mod does in a few plain
+sentences, how to install it, its commands and its options. Keep it short, and
+put long reference material in a `docs/` folder beside it, as atelier does. A
+diagram goes in the mod's `assets/` folder. A new mod also gets an entry in
 `.claude-plugin/marketplace.json`, with its `name`, its `source`
 (`./mods/<name>`) and the `description` of its `plugin.json`, so it can be
 installed from the marketplace.

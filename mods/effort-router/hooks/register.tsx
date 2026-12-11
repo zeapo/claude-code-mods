@@ -120,7 +120,7 @@ const implementerDescription = ({ subModel, implSubEffort }: Settings): string =
 // The main loop pays for its whole conversation again on each request, so the
 // note keeps the code out of it: the implementer does the reading.
 const implNote = ({ mainEfforts, subModel, implSubEffort }: Settings): string =>
-  `[effort-router] This message was routed as implementation work. You are the orchestrator, running at ${mainEfforts.impl} effort, and you direct the work without reading the code: whatever you read stays in this conversation and is paid for again on every later request. Hand the change to the \`effort-router:implementer\` agent (model ${subModelText(subModel)}, ${implSubEffort} effort by default) and brief it the way the user briefs you: the goal, what done looks like, the constraints and decisions from this conversation, and how to verify. Name files or symbols only when they are already known here. Do not open files to locate the change or to spell out the edits: the implementer finds and reads the code itself. Pass effort "xhigh" on the Agent call for a hard change and "medium" for a mechanical one, and run independent parts as parallel agents. Afterwards go by the implementer's report and the checks it ran. Look at the diff only where the report leaves a doubt, and send a correction to an implementer rather than making it yourself. Only an edit of a line or two in code already in this conversation is quicker to make yourself.`
+  `[effort-router] This message was routed as implementation work. You are the orchestrator, running at ${mainEfforts.impl} effort, and you direct the work without reading the code: whatever you read stays in this conversation and is paid for again on every later request. Hand the change to the \`effort-router:implementer\` agent (model ${subModelText(subModel)}, ${implSubEffort} effort by default) and brief it the way the user briefs you: the goal, what done looks like, the constraints and decisions from this conversation, and how to verify. Name files or symbols only when they are already known here. Do not open files to locate the change or to spell out the edits: the implementer finds and reads the code itself. Pass effort "xhigh" on the Agent call for a hard change and "medium" for a mechanical one, and run independent parts as parallel agents. Afterwards go by the implementer's report and the checks it ran. Look at the diff only where the report leaves a doubt. A correction, or a follow-up on a change an implementer made, goes back to that same implementer with SendMessage rather than to a new one or to you: it resumes with the code it already read, where a new one reads it again. Only an edit of a line or two in code already in this conversation is quicker to make yourself.`
 
 /** An approval or a nudge with no content of its own. */
 const ACK =
@@ -157,24 +157,18 @@ const isRoutedModel = (model: string, mainModel: string): boolean => {
 }
 
 /**
- * What the band shows after the mode name: ` · <model> · <effort> (pinned)`,
- * as the main loop's last request in this mode went out; before one, the
- * effort the mode asks for alone.
+ * What the band shows after the mode: `<model> · <effort>`, as the main loop's
+ * last request in this mode went out; before one, the effort the mode asks for
+ * alone.
  */
-const label = (
-  mode: Mode,
-  pin: Pin,
-  sent: Sent | null,
-  effort: Effort,
-): string => {
+const ranWith = (mode: Mode, sent: Sent | null, effort: Effort): string => {
   const shown =
     sent !== null && sent.mode === mode ? sent : { model: '', effort }
 
-  return (
-    (shown.model === '' ? '' : ` · ${shortModel(shown.model)}`) +
-    (shown.effort === undefined ? '' : ` · ${shown.effort}`) +
-    (pin === 'auto' ? '' : ' (pinned)')
-  )
+  return [
+    ...(shown.model === '' ? [] : [shortModel(shown.model)]),
+    ...(shown.effort === undefined ? [] : [shown.effort]),
+  ].join(' · ')
 }
 
 /** How the last message was routed, in a few words. */
@@ -451,11 +445,11 @@ export const register: Register = (on, options) => {
       : next(e)
   })
 
-  // One row in the band above the prompt: the mode, what it asks of the main
-  // loop, and how the last message was routed. Reading the atoms here
-  // subscribes the row, so each update draws it again; a model switch draws
-  // it again through the hook below. A session the mod does not route gets a
-  // dim row saying so instead.
+  // One row in the band above the prompt: a badge, the mode in force, what
+  // the main loop last ran with in it, a pin, and how the last message was
+  // routed. Reading the atoms here subscribes the row, so each update draws it
+  // again; a model switch draws it again through the hook below. A session the
+  // mod does not route gets a muted badge and a dim row saying so instead.
   on('ui.render', { component: 'AbovePrompt' }, async ($, e, next) => {
     if (e.props.hasSurvey) {
       return next(e)
@@ -466,8 +460,13 @@ export const register: Register = (on, options) => {
 
     if (!isRoutedModel(model, mainModel)) {
       return (
-        <Text dimColor wrap="truncate-end">
-          {`○ not routed · ${shortModel(model)} · only models matching "${mainModel}"`}
+        <Text wrap="truncate-end">
+          <Text dimColor inverse>
+            {' EFFORT ROUTER '}
+          </Text>
+          <Text dimColor>
+            {` not routed · ${shortModel(model)} · only models matching "${mainModel}"`}
+          </Text>
         </Text>
       )
     }
@@ -476,7 +475,7 @@ export const register: Register = (on, options) => {
     const pin = await read($, pinAtom)
     const last = await read($, lastAtom)
     const sent = await read($, sentAtom)
-    // While pinned, `(pinned)` already says how the message was routed.
+    // While pinned, `pinned` already says how the message was routed.
     const isLastShown =
       settings.verbose &&
       last !== null &&
@@ -484,11 +483,16 @@ export const register: Register = (on, options) => {
 
     return (
       <Text wrap="truncate-end">
-        <Text color={MODE_COLOR[mode]} weight="bold">
-          ● {mode}
+        <Text color="claude" inverse weight="bold">
+          {' EFFORT ROUTER '}
         </Text>
-        <Text dimColor>{label(mode, pin, sent, mainEfforts[mode])}</Text>
-        {isLastShown && <Text dimColor> · </Text>}
+        <Text>{' '}</Text>
+        <Text color={MODE_COLOR[mode]} weight="bold">
+          {'● ' + mode}
+        </Text>
+        <Text dimColor>{' · ' + ranWith(mode, sent, mainEfforts[mode])}</Text>
+        {pin !== 'auto' && <Text dimColor>{' · pinned'}</Text>}
+        {isLastShown && <Text dimColor>{' · '}</Text>}
         {isLastShown &&
           (isUndecided(last) ? (
             <Text color="warning">{lastText(last, settings)}</Text>
