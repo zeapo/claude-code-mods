@@ -605,9 +605,9 @@ const drain = async ($: Api): Promise<void> => {
 const publish = ($: Api): Promise<void> => {
   publishing = publishing
     .then(async () => {
-      // What the mod writes under runs/ is no part of the project's history.
+      // What the mod writes under .atelier/ is no part of the project's history.
       if (!isIgnoreWritten) {
-        await $.fs.write(inSession(DIR + '/.gitignore'), 'runs/\n', { ifVersion: 0 }).catch(() => undefined)
+        await ignore($).catch(() => undefined)
         isIgnoreWritten = true
       }
 
@@ -868,23 +868,32 @@ const uncommitted = async ($: Api, folder: string, isAtelierLeftOut = false): Pr
     .length
 }
 
-/** Adds to .atelier/.gitignore the lines it lacks, and keeps the rest; writes it whole where there is none. */
-const ignore = async ($: Api, lines: readonly string[]): Promise<void> => {
+/** What .atelier/.gitignore holds by default: all of .atelier/ is out of git but this file and the yml config. */
+const IGNORE_DEFAULT = '*\n!.gitignore\n!*.yml\n'
+
+/**
+ * Keeps .atelier/ out of git but its config, through .atelier/.gitignore in the
+ * session's folder. Where there is no file the default is written. A file with
+ * a `*` line is up to date or the person's, and is left alone. Any other file
+ * keeps its text and gets the default lines after it, whole: one of them
+ * standing before the `*` would be overridden by it. A write that fails
+ * rejects: the caller says whether that matters.
+ */
+const ignore = async ($: Api): Promise<void> => {
   const path = inSession(DIR + '/.gitignore')
   const now = await $.fs.read(path).catch(() => null)
 
   if (now === null) {
-    await $.fs.write(path, ['runs/', ...lines.filter(line => line !== 'runs/')].join('\n') + '\n', { ifVersion: 0 }).catch(() => undefined)
+    await $.fs.write(path, IGNORE_DEFAULT, { ifVersion: 0 })
 
     return
   }
 
-  const have = now.split('\n').map(line => line.trim())
-  const missing = lines.filter(line => !have.includes(line))
-
-  if (missing.length > 0) {
-    await $.fs.write(path, now + (now === '' || now.endsWith('\n') ? '' : '\n') + missing.join('\n') + '\n').catch(() => undefined)
+  if (now.split('\n').some(line => line.trim() === '*')) {
+    return
   }
+
+  await $.fs.write(path, now + (now === '' || now.endsWith('\n') ? '' : '\n') + IGNORE_DEFAULT)
 }
 
 // The lines around atelier's block in the repository's info/exclude: what is
@@ -1049,7 +1058,7 @@ const placeRun = async ($: Api, asked: { on: string; layer: string }, runId: str
     const kept = relativeTo(root + '/' + DIR, dir)
 
     if (kept !== null && kept !== '') {
-      await ignore($, ['runs/', kept + '/'])
+      await ignore($).catch(() => undefined)
     }
 
     const made = await git($, ['worktree', 'add', '-b', branch, path, base], '', config.worktree.timeoutSeconds * 1000)
@@ -2643,7 +2652,7 @@ export const register: Register = on => {
         await $.fs.write(inSession(CONFIG_PATH), source)
       }
 
-      await $.fs.write(inSession(DIR + '/.gitignore'), 'runs/\n', { ifVersion: 0 })
+      await ignore($)
       await loadConfig($)
       await registerAgents($)
 
@@ -3122,7 +3131,7 @@ export const register: Register = on => {
       }
 
       // What the run's folder holds now: the board shows what the run changes from here.
-      await $.fs.write(inSession(DIR + '/.gitignore'), 'runs/\n', { ifVersion: 0 }).catch(() => undefined)
+      await ignore($).catch(() => undefined)
       made.base = await snapshot($, made, '')
       changesOf.delete(made.id)
 

@@ -285,6 +285,13 @@ const world = (on: On, files: Record<string, string> = {}) => {
     repo: null as Repo | null,
     // The agents whose events the mod is handling, the latest last (see LOOPS).
     loops: [] as string[],
+    // Every write the mod asked for, landed or not, by the file's name in the project.
+    // gits: how many git commands had been asked for before it.
+    writes: [] as { path: string; text: string; ifVersion: number | undefined; gits: number }[],
+    // The files no write reaches: a write there fails.
+    locked: new Set<string>(),
+    // The files someone else writes right after the mod looked for them and found none: name and text.
+    late: new Map<string, string>(),
   }
 
   // The folder of the loop the mod's hook runs in: the agent's own when it was started in one, else the session's.
@@ -360,22 +367,38 @@ const world = (on: On, files: Record<string, string> = {}) => {
     return { value: undefined }
   })
   on('fs.read', (_, e) => {
-    const found = state.files.get(inProject(e.path))
+    const path = inProject(e.path)
+    const found = state.files.get(path)
 
     if (found === undefined) {
+      const late = state.late.get(path)
+
+      // Not there when read, and there a moment later.
+      if (late !== undefined) {
+        state.files.set(path, late)
+        state.late.delete(path)
+      }
+
       throw new Error('read failed: ENOENT')
     }
 
     return { value: found }
   })
   on('fs.write', (_, e) => {
-    const isThere = state.files.has(inProject(e.path))
+    const path = inProject(e.path)
+    const isThere = state.files.has(path)
+
+    state.writes.push({ path, text: e.text, ifVersion: e.ifVersion, gits: state.gits.length })
+
+    if (state.locked.has(path)) {
+      throw new Error('write failed: EACCES')
+    }
 
     if (e.ifVersion === 0 && isThere) {
       return { value: { isSet: false, version: 1 } }
     }
 
-    state.files.set(inProject(e.path), e.text)
+    state.files.set(path, e.text)
 
     return { value: e.ifVersion === undefined ? undefined : { isSet: true, version: 1 } }
   })
@@ -592,6 +615,11 @@ const stored = (on: On, run: unknown) => {
 
 /** An agent's description without the run's id: "atelier reviewers:spec, round 2". */
 const named = (agent: { description: string }): string => agent.description.replace(/ \([^()]*\)$/, '')
+
+// The file that keeps .atelier/ out of git, and what atelier writes there: everything is ignored but the file itself
+// and the yml files at the top of .atelier/.
+const IGNORE = '.atelier/.gitignore'
+const KEPT_OUT = '*\n!.gitignore\n!*.yml\n'
 
 
 test('globs name the team a path belongs to', () => {
@@ -991,7 +1019,7 @@ test('/atelier on briefs the lead and shows the band with the subject', async ($
   expect(turnedOn.text?.includes('atelier is on')).toBe(true)
   // The board is written from the first moment, and git never sees it.
   await engine.tick()
-  expect(engine.files.get('.atelier/.gitignore')).toBe('runs/\n')
+  expect(engine.files.get(IGNORE)).toBe(KEPT_OUT)
   expect(engine.files.get('.atelier/runs/board.html')?.includes('<title>atelier')).toBe(true)
   // The reply is the config in force and the tests; the teams and the run are /atelier status's.
   expect(turnedOn.text).toBe('atelier is on: the main loop is the design lead.\nConfig: .atelier/atelier.yml\nTests: npm test')
@@ -2464,8 +2492,9 @@ test('a run in git works in a worktree of its own, its agents and commands there
   expect(started.includes('It works in a new layer of the stack, retry: a git worktree at ' + path + ', on the branch atelier/retry, stacked on main. You stay in this folder.')).toBe(true)
   expect(started.includes('This folder has 1 uncommitted change (outside .atelier/) that the new worktree does not have: it starts from the last commit of main.')).toBe(true)
   expect(engine.gits.includes('worktree add -b atelier/retry ' + path + ' main')).toBe(true)
-  // The worktrees atelier makes are no part of the project's history; the person's own lines stay.
-  expect(engine.files.get('.atelier/.gitignore')).toBe('runs/\n*.log\nworktrees/\n')
+  // The worktrees atelier makes are no part of the project's history, as nothing under .atelier/ is but its config:
+  // the person's own lines stay, the three lines come after them, and none names the worktrees' folder.
+  expect(engine.files.get(IGNORE)).toBe('runs/\n*.log\n*\n!.gitignore\n!*.yml\n')
   // The board's Changes are read in the worktree, and kept with the run's records.
   expect(engine.snapshots).toEqual([path])
   await engine.settle()
@@ -2648,7 +2677,7 @@ test('the person\'s hooks make and set up the worktree with the ATELIER_ variabl
   await engine.settle()
   expect(runOf(engine).cwd).toBe('/wt/retry-2')
   // A worktree a command makes is its own: atelier writes no line for it, nor runs git worktree add.
-  expect(engine.files.get('.atelier/.gitignore')).toBe('runs/\n')
+  expect(engine.files.get(IGNORE)).toBe(KEPT_OUT)
   expect(engine.gits.some(line => line.startsWith('worktree add'))).toBe(false)
   expect(repo.worktrees.map(tree => tree.path)).toEqual(['/wt/retry', '/wt/retry-2'])
 })
@@ -2848,6 +2877,333 @@ test('git ignores the junk a run leaves in its layer through a block of info/exc
   expect((await $.command.run(command('drop retry'))).text).toBe('Layer retry is dropped: its worktree at ' + path + ' is removed, and its branch atelier/retry is kept.')
   expect(engine.gits.slice(before).filter(line => line.startsWith(path + ': ')).slice(0, 2)).toEqual([path + ': ' + asked, path + ': status --porcelain'])
   expect(engine.files.get('.git/info/exclude')?.split('# <<< atelier <<<').length).toBe(2)
+})
+
+/** A .atelier/.gitignore as atelier finds it (null: there is none), and as it leaves it. */
+const IGNORES: readonly (readonly [what: string, before: string | null, after: string])[] = [
+  ['none there is written, the three lines', null, KEPT_OUT],
+  ['an empty one is given the three lines', '', KEPT_OUT],
+  ['an older one keeps its lines, the three after them', 'runs/\nworktrees/\n', 'runs/\nworktrees/\n*\n!.gitignore\n!*.yml\n'],
+  ['one that does not end with a newline is given one first', 'runs/\n*.log', 'runs/\n*.log\n*\n!.gitignore\n!*.yml\n'],
+  // A !*.yml above the * would be overridden by it: the three lines go in whole, and in order.
+  ['one that holds !*.yml and no * line is given the three lines whole', '# mine\n!*.yml\n', '# mine\n!*.yml\n*\n!.gitignore\n!*.yml\n'],
+  // A star in a line is not the * line: a folder's content, a negation, a comment, the specs' own rule.
+  ['one whose lines hold a star and are none of them * is given the three lines', 'runs/\nbuild/*\n!*\n# *\n!specs/**\n', 'runs/\nbuild/*\n!*\n# *\n!specs/**\n*\n!.gitignore\n!*.yml\n'],
+  ['one with a * line is left as it is, the rules that version the specs with it', '*\n!.gitignore\n!*.yml\n!specs/\n!specs/**\n', '*\n!.gitignore\n!*.yml\n!specs/\n!specs/**\n'],
+  ['one that is a * line alone is left as it is', '*\n', '*\n'],
+  ['one whose * line has spaces around it, after other lines, is left as it is', 'runs/\n  * \n!specs/', 'runs/\n  * \n!specs/'],
+]
+
+/** A run starts, and nothing refuses it. */
+const begun = async ($: Engine): Promise<void> => {
+  expect((await $.tool.run(starting(TASKS))).deny).toBe(undefined)
+}
+
+/** The four places that bring .atelier/.gitignore up to date, each with how it is reached (null: by the board's first write). */
+const IGNORING: readonly { where: string; isRepo: boolean; go: (($: Engine) => Promise<void>) | null }[] = [
+  // Once per load of the mod, as the board is first written.
+  { where: 'a publish', isRepo: false, go: null },
+  {
+    where: '/atelier init',
+    isRepo: false,
+    go: async $ => {
+      await $.command.run(command('init'))
+    },
+  },
+  // Outside git no layer is placed: the start of the run alone.
+  { where: 'the start of a run', isRepo: false, go: begun },
+  // In a repository the layer is placed, then the run starts: the second finds what the first left.
+  { where: 'the placing of a layer', isRepo: true, go: begun },
+]
+
+for (const place of IGNORING) {
+  for (const [what, before, after] of IGNORES) {
+    test('.atelier/.gitignore at ' + place.where + ': ' + what, async ($, on) => {
+      const engine = world(on, { '.atelier/atelier.yml': 'stages: [design, build]', '.atelier/specs/retry.md': '# Retry' })
+      const put = (): void => {
+        if (before === null) {
+          engine.files.delete(IGNORE)
+        } else {
+          engine.files.set(IGNORE, before)
+        }
+      }
+
+      if (place.isRepo) {
+        engine.setRepo()
+      }
+
+      // The publish is the first to look, as the board is first written: the file is as it is before the session starts.
+      put()
+      await $.session.start(SESSION)
+      await $.command.run(command('on'))
+      await engine.tick()
+
+      if (place.go !== null) {
+        // The publish had its turn, the one it has per load of the mod: the file is put back, and the place alone sees to it.
+        put()
+        engine.writes.length = 0
+        await place.go($)
+      }
+
+      const writes = engine.writes.filter(write => write.path === IGNORE)
+
+      expect(engine.files.get(IGNORE)).toBe(after)
+      // Left alone, it is not written at all; else it is written once, whole, with no line for runs/ or the worktrees.
+      expect(writes.map(write => write.text)).toEqual(after === before ? [] : [after])
+      expect(engine.gits.some(line => line.startsWith('worktree add'))).toBe(place.isRepo)
+
+      // The placing of a layer writes it before git is asked for the worktree; the start of its run comes after.
+      if (place.isRepo && writes.length > 0) {
+        expect(writes[0]?.gits).toBeLessThan(engine.gits.findIndex(line => line.startsWith('worktree add')) + 1)
+      }
+
+      // Where there was none it is written only if there is still none.
+      if (before === null) {
+        expect(writes[0]?.ifVersion).toBe(0)
+      }
+    })
+  }
+}
+
+test('.atelier/.gitignore, once it holds the three lines, is written by no place again', async ($, on) => {
+  const engine = world(on, { '.atelier/atelier.yml': 'stages: [design, build]', '.atelier/specs/retry.md': '# Retry' })
+  const written = (): string[] => engine.writes.filter(write => write.path === IGNORE).map(write => write.text)
+
+  engine.setRepo()
+  await $.session.start(SESSION)
+  await $.command.run(command('on'))
+  await engine.tick()
+  // There was none: the publish wrote it.
+  expect(written()).toEqual([KEPT_OUT])
+
+  // An init, then a layer and its run: each finds its own lines, and writes nothing.
+  await $.command.run(command('init'))
+  await $.command.run(command('init'))
+  await begun($)
+  await engine.settle()
+  expect(written()).toEqual([KEPT_OUT])
+  expect(engine.files.get(IGNORE)).toBe(KEPT_OUT)
+
+  // An older file is appended to once, and what that left is not appended to again.
+  engine.files.set(IGNORE, 'runs/\nworktrees/\n')
+  await $.command.run(command('init'))
+  await $.command.run(command('init'))
+  expect(written()).toEqual([KEPT_OUT, 'runs/\nworktrees/\n*\n!.gitignore\n!*.yml\n'])
+  expect(engine.files.get(IGNORE)).toBe('runs/\nworktrees/\n*\n!.gitignore\n!*.yml\n')
+})
+
+test('/atelier init and /atelier init force both bring .atelier/.gitignore up to date, whether or not they write the config', async ($, on) => {
+  const engine = world(on)
+  const own = '*\n!.gitignore\n!*.yml\n!specs/\n!specs/**\n'
+
+  await $.session.start(SESSION)
+  await $.command.run(command('on'))
+  await engine.tick()
+
+  // No config yet: init writes it, and an older .gitignore is given the three lines.
+  engine.files.set(IGNORE, 'runs/\n')
+  expect((await $.command.run(command('init'))).text?.startsWith('Wrote .atelier/atelier.yml.')).toBe(true)
+  expect(engine.files.get(IGNORE)).toBe('runs/\n*\n!.gitignore\n!*.yml\n')
+  expect(engine.files.has('.atelier/atelier.yml')).toBe(true)
+
+  // The config is there, and left as it is: the .gitignore is brought up to date all the same, or written where there is none.
+  engine.files.set(IGNORE, 'runs/\nworktrees/\n')
+  expect((await $.command.run(command('init'))).text?.includes('already there')).toBe(true)
+  expect(engine.files.get(IGNORE)).toBe('runs/\nworktrees/\n*\n!.gitignore\n!*.yml\n')
+  engine.files.delete(IGNORE)
+  expect((await $.command.run(command('init'))).text?.includes('already there')).toBe(true)
+  expect(engine.files.get(IGNORE)).toBe(KEPT_OUT)
+
+  // init force writes the config again, and does the same: an empty file, none, an older one.
+  engine.files.set(IGNORE, '')
+  expect((await $.command.run(command('init force'))).text?.startsWith('Wrote .atelier/atelier.yml.')).toBe(true)
+  expect(engine.files.get(IGNORE)).toBe(KEPT_OUT)
+  engine.files.delete(IGNORE)
+  await $.command.run(command('init force'))
+  expect(engine.files.get(IGNORE)).toBe(KEPT_OUT)
+  engine.files.set(IGNORE, 'runs/\n*.log')
+  await $.command.run(command('init force'))
+  expect(engine.files.get(IGNORE)).toBe('runs/\n*.log\n*\n!.gitignore\n!*.yml\n')
+
+  // A file with a * line is the person's: neither writes it.
+  engine.files.set(IGNORE, own)
+  engine.writes.length = 0
+  await $.command.run(command('init'))
+  await $.command.run(command('init force'))
+  expect(engine.files.get(IGNORE)).toBe(own)
+  expect(engine.writes.some(write => write.path === IGNORE)).toBe(false)
+})
+
+test('.atelier/.gitignore is written whole only while there is still none: one that appears meanwhile is left as it is', async ($, on) => {
+  const engine = world(on, { '.atelier/atelier.yml': 'stages: [design, build]', '.atelier/specs/retry.md': '# Retry' })
+  const own = '*\n!.gitignore\n!*.yml\n!specs/\n!specs/**\n'
+
+  // The publish finds none, and the person's own is there before it writes.
+  engine.late.set(IGNORE, own)
+  await $.session.start(SESSION)
+  await $.command.run(command('on'))
+  await engine.tick()
+  expect(engine.files.get(IGNORE)).toBe(own)
+
+  // The same at /atelier init, and at the start of a run.
+  engine.files.delete(IGNORE)
+  engine.late.set(IGNORE, '*\n')
+  await $.command.run(command('init'))
+  expect(engine.files.get(IGNORE)).toBe('*\n')
+  engine.files.delete(IGNORE)
+  engine.late.set(IGNORE, own)
+  await begun($)
+  expect(engine.files.get(IGNORE)).toBe(own)
+  // Each of the three looked for the file before it wrote.
+  expect(engine.late.size).toBe(0)
+})
+
+for (const isRepo of [false, true]) {
+  test('a write of .atelier/.gitignore that fails stops neither the board nor a run ' + (isRepo ? 'and its layer in a repository' : 'outside git') + ', and fails /atelier init', async ($, on) => {
+    const engine = world(on, { '.atelier/atelier.yml': 'stages: [design, build]', '.atelier/specs/retry.md': '# Retry' })
+    const tries = (): number => engine.writes.filter(write => write.path === IGNORE).length
+
+    if (isRepo) {
+      engine.setRepo()
+    }
+
+    engine.locked.add(IGNORE)
+    await $.session.start(SESSION)
+    await $.command.run(command('on'))
+    await engine.tick()
+    // The publish tried, and the board is written all the same.
+    expect(tries()).toBe(1)
+    expect(engine.files.has(IGNORE)).toBe(false)
+    expect(engine.files.get('.atelier/runs/board.html')?.includes('<title>atelier')).toBe(true)
+
+    // That try was the one of this load of the mod, failed or not: the publishes that follow do not try again.
+    for (const subject of ['Retry policy', 'Backoff', '']) {
+      const boards = engine.writes.filter(write => write.path.startsWith('.atelier/runs/')).length
+
+      await $.command.run(command(('focus ' + subject).trim()))
+      await engine.tick()
+      expect(engine.writes.filter(write => write.path.startsWith('.atelier/runs/')).length).toBeGreaterThan(boards)
+    }
+
+    expect(tries()).toBe(1)
+    expect(engine.files.has(IGNORE)).toBe(false)
+
+    // The start of a run, and in a repository the placing of its layer: an older file that cannot be appended to refuses nothing.
+    const before = tries()
+
+    engine.files.set(IGNORE, 'runs/\n')
+
+    const started = await $.tool.run(starting(TASKS))
+
+    expect(started.deny).toBe(undefined)
+    expect(String(started.result).includes('It works in a new layer of the stack, retry')).toBe(isRepo)
+    // One try at the start of the run, and one before it where a layer is placed.
+    expect(tries()).toBe(before + (isRepo ? 2 : 1))
+    expect(engine.files.get(IGNORE)).toBe('runs/\n')
+    await engine.settle()
+    expect(runOf(engine).specPath).toBe('.atelier/specs/retry.md')
+    expect(engine.agent('build orchestrator') === undefined).toBe(false)
+
+    // /atelier init is the one place that does not swallow it: the command fails, and answers nothing of its own.
+    expect(await $.command.run(command('init')).then(answer => answer?.text ?? null, () => null)).toBe(null)
+    expect(engine.files.get(IGNORE)).toBe('runs/\n')
+  })
+}
+
+test('a publish brings .atelier/.gitignore up to date once per load of the mod: the publishes that follow leave it as it is', async ($, on) => {
+  const engine = world(on, { '.atelier/atelier.yml': 'stages: [design, build]', '.atelier/specs/retry.md': '# Retry' })
+  const ours = (): string[] => engine.writes.filter(write => write.path === IGNORE).map(write => write.text)
+  const boards = (): number => engine.writes.filter(write => write.path.startsWith('.atelier/runs/')).length
+
+  await $.session.start(SESSION)
+  await $.command.run(command('on'))
+  await engine.tick()
+  // The first publish of the load: there was no file, and it wrote it.
+  expect(ours()).toEqual([KEPT_OUT])
+
+  // An older file is put back. A subject set, changed and cleared: three publishes, with no run and no init.
+  engine.files.set(IGNORE, 'runs/\nworktrees/\n')
+  engine.writes.length = 0
+
+  for (const subject of ['Retry policy', 'Backoff', '']) {
+    const before = boards()
+
+    await $.command.run(command(('focus ' + subject).trim()))
+    await engine.tick()
+    // The board was written again, and the .gitignore was not.
+    expect(boards()).toBeGreaterThan(before)
+    expect(ours()).toEqual([])
+    expect(engine.files.get(IGNORE)).toBe('runs/\nworktrees/\n')
+  }
+
+  // Nor where there is none any more.
+  engine.files.delete(IGNORE)
+  await $.command.run(command('focus Retry policy'))
+  await engine.tick()
+  expect(ours()).toEqual([])
+  expect(engine.files.has(IGNORE)).toBe(false)
+})
+
+test('the placing of a layer alone brings .atelier/.gitignore up to date, before git adds the worktree, though the run then never starts', async ($, on) => {
+  const engine = world(on, { '.atelier/atelier.yml': 'stages: [design, build]\nworktree: { setup: npm ci }', '.atelier/specs/retry.md': '# Retry' })
+  const repo = engine.setRepo()
+  const ours = () => engine.writes.filter(write => write.path === IGNORE)
+  const at = (name: string): string => '/proj/.atelier/worktrees/' + name
+
+  await $.session.start(SESSION)
+  await $.command.run(command('on'))
+  await engine.tick()
+
+  // The publish had its turn: an older file is put back, for the placing of the layer alone.
+  engine.files.set(IGNORE, 'runs/\nworktrees/\n')
+  engine.writes.length = 0
+  // atelier makes the worktree itself, the setup fails in it, and the start is refused: no run starts.
+  engine.setHookExit('npm ci', 1)
+  expect(((await $.tool.run(starting(TASKS))).deny ?? '').startsWith('worktree.setup failed in ' + at('retry') + ', so the run did not start and no layer was added to the stack.')).toBe(true)
+  await engine.settle()
+  expect(repo.worktrees.map(tree => tree.path)).toEqual([at('retry')])
+  expect(runOf(engine)).toBe(null)
+  // The person's lines, then the three, in one write.
+  expect(engine.files.get(IGNORE)).toBe('runs/\nworktrees/\n*\n!.gitignore\n!*.yml\n')
+  expect(ours().map(write => write.text)).toEqual(['runs/\nworktrees/\n*\n!.gitignore\n!*.yml\n'])
+
+  // It was asked for before git was asked to add the worktree.
+  const added = engine.gits.findIndex(line => line.startsWith('worktree add'))
+
+  expect(added).toBeGreaterThan(-1)
+  expect(ours()[0]?.gits).toBeLessThan(added + 1)
+
+  // No file, in the same way: the three lines, written only if there is still none.
+  engine.files.delete(IGNORE)
+  engine.writes.length = 0
+  expect(((await $.tool.run(starting(TASKS))).deny ?? '').startsWith('worktree.setup failed in ' + at('retry-2') + ', ')).toBe(true)
+  expect(engine.files.get(IGNORE)).toBe(KEPT_OUT)
+  expect(ours().map(write => [write.text, write.ifVersion])).toEqual([[KEPT_OUT, 0]])
+
+  // A write that fails there is swallowed: the worktree is made all the same, and what refuses the start is the setup, not the write.
+  engine.files.set(IGNORE, 'runs/\n')
+  engine.locked.add(IGNORE)
+  engine.writes.length = 0
+  expect(((await $.tool.run(starting(TASKS))).deny ?? '').startsWith('worktree.setup failed in ' + at('retry-3') + ', ')).toBe(true)
+  expect(ours().length).toBe(1)
+  expect(engine.files.get(IGNORE)).toBe('runs/\n')
+  expect(repo.worktrees.map(tree => tree.path)).toEqual([at('retry'), at('retry-2'), at('retry-3')])
+  expect(runOf(engine)).toBe(null)
+})
+
+test('a layer placed under .atelier/ has no line of its own in .atelier/.gitignore, wherever worktree.dir puts it there', async ($, on) => {
+  const engine = world(on, { '.atelier/atelier.yml': 'stages: [design, build]\nworktree: { dir: .atelier/trees }', '.atelier/specs/retry.md': '# Retry' })
+
+  engine.setRepo()
+  await $.session.start(SESSION)
+  await $.command.run(command('on'))
+
+  const started = String((await $.tool.run(starting(TASKS))).result)
+
+  expect(started.includes('a git worktree at /proj/.atelier/trees/retry, on the branch atelier/retry')).toBe(true)
+  // The * line covers the folder, whatever its name: no trees/ line, and no runs/ one.
+  expect(engine.files.get(IGNORE)).toBe(KEPT_OUT)
+  expect(engine.writes.filter(write => write.path === IGNORE).every(write => write.text === KEPT_OUT)).toBe(true)
 })
 
 test('a session in a subfolder of the repository works in that subfolder of the worktree, which git spells its own way', async ($, on) => {
