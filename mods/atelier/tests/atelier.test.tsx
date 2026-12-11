@@ -261,6 +261,8 @@ const world = (on: On, files: Record<string, string> = {}) => {
     clock: mock.clock(on),
     files: new Map(Object.entries(files)),
     registered: [] as Record<string, unknown>[],
+    // The tools the mod registered, each as it described it to the model.
+    tools: [] as Record<string, unknown>[],
     spawned: [] as Spawn[],
     prompts: [] as string[],
     messages: [] as { to: unknown; text: string }[],
@@ -324,7 +326,11 @@ const world = (on: On, files: Record<string, string> = {}) => {
 
     return { value: { agent: 'atelier:' + e.name } }
   })
-  on('tool.register', (_, e) => ({ value: { tool: 'mcp__atelier__' + e.name } }))
+  on('tool.register', (_, e) => {
+    state.tools.push(e as unknown as Record<string, unknown>)
+
+    return { value: { tool: 'mcp__atelier__' + e.name } }
+  })
   on('session.start', (_, e) => ({ cwd: e.cwd }))
   on('session.cwd', () => ({ value: loopFolder() }))
   // The person's home, where their own configs are, and the mod's store, which sessions share.
@@ -1029,6 +1035,186 @@ test('with atelier off there is no band, no note and no run', async ($, on) => {
 
   expect((await ui.find({ type: 'Text' }))?.text).toBe('engine')
   await ui.unmount()
+})
+
+test('the lead of a workflow whose stages write code is told that code goes through the atelier, and of no other mod', async ($, on) => {
+  world(on, { '.atelier/atelier.yml': 'test:\n  command: npm test' })
+
+  await $.session.start(SESSION)
+
+  const brief = (await $.command.run(command('on'))).context?.[0] ?? ''
+
+  // The sentence names no mod whose note it overrides: whatever note it is, code goes through a run.
+  expect(brief.includes('whatever another note asks of you: in this session, code goes through the atelier')).toBe(true)
+  expect(brief.includes('Do not write the code or the tests yourself and do not hand them to any other agent, whatever another note asks of you: in this session, code goes through the atelier.')).toBe(true)
+  expect(brief.includes('effort-router')).toBe(false)
+
+  // The same of the brief written from a config, the defaults and a project's own teams alike.
+  for (const config of [DEFAULT_CONFIG, parseConfig(YAML).config]) {
+    expect(leadBrief(config).includes('whatever another note asks of you: in this session, code goes through the atelier')).toBe(true)
+    expect(leadBrief(config).includes('effort-router')).toBe(false)
+  }
+})
+
+test('nothing atelier gives a model names effort-router: its agent types, its tools, the line each message carries, what a run tells its agents and its lead from its start to its end', async ($, on) => {
+  const engine = world(on, { '.atelier/atelier.yml': 'test:\n  command: npm test', '.atelier/specs/retry.md': '# Retry\nretry(fn, times) calls fn again.' })
+  const names = (text: string): boolean => text.includes('effort-router')
+
+  await $.session.start(SESSION)
+
+  // The orchestrators' and the teams' agent types, and the tools with what describes them.
+  expect(engine.registered.map(spec => spec.name)).toEqual(['orchestrator-build', 'critic', 'implementer', 'tester', 'reviewer'])
+  expect(names(JSON.stringify(engine.registered))).toBe(false)
+  expect(engine.tools.length > 0).toBe(true)
+  expect(names(JSON.stringify(engine.tools))).toBe(false)
+
+  // The same prompts written from a config with teams and prompts of the project's own.
+  const { config } = parseConfig(YAML)
+
+  for (const team of config.teams) {
+    expect(names(teamPrompt(team, config))).toBe(false)
+  }
+
+  for (const stage of config.stages.filter(stage => stage.mode === 'orchestrated')) {
+    expect(names(orchestratorPrompt(config, stage))).toBe(false)
+  }
+
+  // The lead's brief, then the line each of the person's messages carries.
+  const turnedOn = await $.command.run(command('on'))
+
+  expect((turnedOn.context ?? []).length > 0).toBe(true)
+  expect(names((turnedOn.context ?? []).join('\n'))).toBe(false)
+
+  const sent = await $.prompt.submit(typed('What about backoff?'))
+
+  expect((sent.context ?? []).length > 0).toBe(true)
+  expect(names((sent.context ?? []).join('\n'))).toBe(false)
+
+  // A run, from its start to its last message. Every text the mod hands a model on the way is kept here:
+  // what its tools answer, what a report is answered with, then what it sends and what it starts its agents with.
+  const given: string[] = []
+  const reporting = async (agentId: string, type: string, text: string): Promise<void> => {
+    given.push(JSON.stringify(await $.agent.report(report(agentId, type, text))))
+  }
+  const started = await $.tool.run(starting(TASKS))
+
+  expect(String(started.result).startsWith('Run retry-')).toBe(true)
+  given.push(String(started.result))
+  await engine.settle()
+
+  const id = runOf(engine).id
+  const orch = engine.agent('build orchestrator')?.agentId ?? ''
+  const dispatched = $.tool.call(call('dispatch', {}, orch))
+
+  await engine.settle(2)
+
+  const [impl1 = '', impl2 = ''] = engine.agents('atelier:implementer').map(agent => agent.agentId)
+  const testers = engine.agents('atelier:tester').map(agent => agent.agentId)
+
+  expect([impl1 === '', impl2 === '', testers.length]).toEqual([false, false, 2])
+  await reporting(impl1, 'atelier:implementer', 'wrote src/retry.ts')
+  await reporting(impl2, 'atelier:implementer', 'wrote src/backoff.ts')
+
+  for (const tester of testers) {
+    await reporting(tester, 'atelier:tester', 'wrote the tests')
+  }
+
+  const reports = String((await dispatched).result)
+
+  expect(reports.includes('implementers-1 (T1): completed')).toBe(true)
+  given.push(reports)
+
+  // The tests fail: the run goes back to build, whose orchestrator has the agent that wrote T1 fix it.
+  engine.setExit(1)
+  await reporting(orch, 'atelier:orchestrator-build', 'Built T1 and T2.')
+  await engine.settle()
+  expect(engine.commands).toEqual(['sh -c npm test'])
+
+  const fed = $.tool.call(call('feedback', { items: [{ team: 'implementers', task_ids: ['T1'], message: 'retry(fn, 2) called fn once.' }] }, orch))
+
+  await engine.settle(2)
+  await reporting(impl1, 'atelier:implementer', 'fixed the loop')
+
+  const fixed = String((await fed).result)
+
+  expect(fixed.includes('fixed the loop')).toBe(true)
+  given.push(fixed)
+
+  // They pass: the review reads the result, and sends the run back to build once.
+  engine.setExit(0)
+  await reporting(orch, 'atelier:orchestrator-build', 'Fixed T1.')
+  await engine.settle()
+
+  const status = String((await $.tool.call(call('status'))).result)
+
+  expect(status.includes('T1 Retry policy: passing')).toBe(true)
+  given.push(status)
+
+  const first = engine.agents('atelier:reviewer')
+
+  expect(first.length).toBe(3)
+  await reporting(first[0]?.agentId ?? '', 'atelier:reviewer', 'Read all of it.\n\n## To fix\n- src/retry.ts:3 counts the first call.\n\n## To decide\n- Should retry log each attempt?')
+  await reporting(first[1]?.agentId ?? '', 'atelier:reviewer', 'No bug found.\n\n## To fix\nNone.\n\n## To decide\nNone.')
+  await reporting(first[2]?.agentId ?? '', 'atelier:reviewer', 'The tests cover it.')
+  await engine.settle()
+
+  // Build and tests again, then the second review, whose return is used: the run goes on to its end.
+  await reporting(orch, 'atelier:orchestrator-build', 'Fixed the count.')
+  await engine.settle()
+
+  const second = engine.agents('atelier:reviewer').slice(3)
+
+  expect(second.length).toBe(3)
+  await reporting(second[0]?.agentId ?? '', 'atelier:reviewer', '## To fix\n- backoff reads as a noun.\n\n## To decide\nNone.')
+  await reporting(second[1]?.agentId ?? '', 'atelier:reviewer', 'Fine.')
+  await reporting(second[2]?.agentId ?? '', 'atelier:reviewer', 'Fine.')
+  await engine.settle()
+  expect(runOf(engine).phase).toBe('done')
+
+  // What the mod sent to agents at work: what the tests sent back, the orchestrator's feedback, what the review sent back.
+  const sentBack = engine.messages.filter(message => message.to === orch).map(message => message.text)
+  const feedback = engine.messages.filter(message => message.to === impl1).map(message => message.text)
+
+  expect(sentBack.map(text => text.slice(0, text.indexOf('.') + 1))).toEqual([
+    'The run came back to your stage: tests sent this back, round 1 of 3.',
+    'The run came back to your stage: review sent this back, round 1 of 1.',
+  ])
+  expect(feedback.length).toBe(1)
+  expect(engine.messages.length).toBe(3)
+
+  // What each agent was started with: the build stage's orchestrator and teams, then the reviewers of both rounds,
+  // who read what build and the tests reported.
+  const briefs = engine.spawned.map(agent => agent.description + '\n' + agent.prompt)
+  const reviews = engine.agents('atelier:reviewer').map(agent => agent.prompt)
+
+  expect(engine.spawned.map(agent => agent.type)).toEqual([
+    'atelier:orchestrator-build',
+    'atelier:implementer',
+    'atelier:implementer',
+    'atelier:tester',
+    'atelier:tester',
+    ...reviews.map(() => 'atelier:reviewer'),
+  ])
+  expect(reviews.length).toBe(6)
+  expect(reviews.every(prompt => prompt.includes('### tests (passed)\n\n$ npm test\nsuite output\n[exit 0]'))).toBe(true)
+  expect(reviews[3]?.includes('## What this stage asked to fix the last time it worked')).toBe(true)
+
+  // What reached the lead: the one message that ends the run, and the report it names. What the person typed is not the mod's.
+  const toLead = engine.prompts.filter(text => text !== 'What about backoff?')
+  const written = engine.files.get('.atelier/runs/' + id + '/report.md') ?? ''
+
+  expect(toLead.length).toBe(1)
+  expect(toLead[0]?.startsWith('Run ' + id + ' is done: it went through build, tests, review.')).toBe(true)
+  expect(toLead[0]?.includes('### Still to fix\n\n### reviewers:spec, round 2\n\n- backoff reads as a noun.')).toBe(true)
+  expect(written.includes('- Should retry log each attempt?')).toBe(true)
+
+  // None of it names effort-router.
+  expect(given.length).toBe(18)
+  expect(given.every(text => text.length > 0)).toBe(true)
+
+  for (const text of [...given, ...sentBack, ...feedback, ...briefs, ...toLead, written]) {
+    expect(names(text)).toBe(false)
+  }
 })
 
 test('a report is sorted by the headings its stage declares, and what the stage does not declare stays in it', () => {

@@ -52,5 +52,14 @@ declare module 'claude-code' {
       /** `null` until the main loop's first routed request. */
       sent: Sent | null
     }
+    /**
+     * atelier's own value, which effort-router only reads: whether atelier's
+     * design lead runs the session, in which case effort-router is off. Absent
+     * where atelier is not installed. Declared here, and not through a
+     * dependency on atelier, so the mod loads without it.
+     */
+    atelier: {
+      enabled: boolean
+    }
   }
 }

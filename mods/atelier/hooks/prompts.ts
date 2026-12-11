@@ -298,7 +298,7 @@ export const leadBrief = (config: Config): string => {
               '. The run goes through these stages in order, the atelier moving it from one to the next as a CI runner does:',
             order.map(stage => stageLine(config, stage)).join('\n'),
             (isWrittenIn(config, order)
-              ? 'Do not write the code or the tests yourself and do not hand them to any other agent, whatever another note asks of you (effort-router\'s implementer included): in this session, code goes through the atelier. '
+              ? 'Do not write the code or the tests yourself and do not hand them to any other agent, whatever another note asks of you: in this session, code goes through the atelier. '
               : '') + started,
           ]),
       ...(order.length === 0 || !config.worktree.enabled

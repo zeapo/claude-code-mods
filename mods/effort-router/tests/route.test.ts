@@ -1,6 +1,7 @@
 import { expect, test } from 'claude-code/testing'
 
 import type { TurnStepInput, TurnStepResult } from 'claude-code'
+import type { Plugin } from 'claude-code/testing'
 
 const STEP: TurnStepInput = {
   turnId: 't1',
@@ -1140,5 +1141,680 @@ test(
       'Mode: impl (main loop at high effort), chosen per message.',
     )
     expect(shown.text).toContain('Settings: main any model (chat low, design xhigh, impl high);')
+  },
+)
+
+// atelier's own word on whether it is on, the session value
+// `{ plugin: 'atelier', key: 'enabled' }`, as effort-router reads it. Taken as a
+// plain address: the tests do not depend on how the mod types a value that is
+// not its own.
+const isAtelierRead = (e: { plugin: string; key: string }) =>
+  e.plugin === 'atelier' && e.key === 'enabled'
+
+// What the band and `/route` say while atelier is on.
+const OFF_ROW = ' EFFORT ROUTER  off · atelier is on'
+const OFF_LINE =
+  "Off: atelier is on in this session, and effort-router steps aside while it is: no classifier call, no note, and the main loop's effort is left alone. /atelier off brings it back."
+
+// The implementer type as the engine offers it to a model, in an agent listing
+// or at dispatch.
+const OFFER = {
+  agent: 'effort-router:implementer',
+  description: 'Implements a code change from a brief.',
+  source: 'plugin',
+  provider: { plugin: 'effort-router', tier: 'user' },
+} as const
+
+test('while atelier is on, a typed message goes on untouched', async ($, on) => {
+  let calls = 0
+  const entered: { text: string; context?: readonly string[] }[] = []
+  const written: string[] = []
+  on('command.register', () => ({ value: { command: 'route' } }))
+  on('session.model', () => ({ value: 'claude-fable-5-2' }))
+  on('state.get', (_, e, next) =>
+    isAtelierRead(e) ? { value: { value: true, version: 1 } } : next(e),
+  )
+  on('state.set', (_, e, next) => {
+    written.push(e.key)
+
+    return next(e)
+  })
+  on('session.messages', () => ({ value: [] }))
+  on('clock.now', () => ({ value: 1000 }))
+  on('model.complete', () => {
+    calls += 1
+
+    return { value: { isAnswered: true, text: 'impl 0.9', usage: USAGE } }
+  })
+  on('prompt.submit', (_, e) => {
+    entered.push({ text: e.text, context: e.context })
+
+    return { text: e.text, context: e.context }
+  })
+
+  // A new session is in impl: with atelier off both get the note, the first
+  // after a classifier call, the second as a bare approval.
+  await $.prompt.submit(typed('refactor the parser into two modules'))
+  await $.prompt.submit(typed('vas-y'))
+  // What the prompt already carries stays as it came.
+  await $.prompt.submit({
+    text: 'add a retry to the fetch',
+    origin: { kind: 'composer' },
+    wait: false,
+    context: ['from another mod'],
+  } as never)
+
+  expect(calls).toBe(0)
+  expect(entered.map(prompt => prompt.text)).toEqual([
+    'refactor the parser into two modules',
+    'vas-y',
+    'add a retry to the fetch',
+  ])
+  expect(entered.map(prompt => prompt.context)).toEqual([
+    undefined,
+    undefined,
+    ['from another mod'],
+  ])
+  // None of mode, pin, stats or last.
+  expect(written).toEqual([])
+})
+
+test("while atelier is on, the main loop keeps the session's own effort", async ($, on) => {
+  const sent: string[] = []
+  const written: unknown[] = []
+  on('command.register', () => ({ value: { command: 'route' } }))
+  on('session.model', () => ({ value: 'claude-fable-5-2' }))
+  on('state.get', (_, e, next) =>
+    isAtelierRead(e) ? { value: { value: true, version: 1 } } : next(e),
+  )
+  on('state.set', (_, e, next) => {
+    if (e.key === 'sent') {
+      written.push(e.value)
+    }
+
+    return next(e)
+  })
+  // Stands for the engine: records what the request would go out with.
+  on('turn.step', async function* (_, e) {
+    sent.push(`${e.model} ${e.effort}`)
+
+    return ANSWER
+  })
+
+  // Pinned to chat, a request at high would go out at low.
+  await $.command.run(route('chat'))
+  for await (const _ of $.turn.step(STEP)) void _
+
+  // Pinned to impl, a request at low would be raised to high.
+  await $.command.run(route('impl'))
+  for await (const _ of $.turn.step({ ...STEP, effort: 'low' })) void _
+
+  expect(sent).toEqual(['claude-fable-5-2 high', 'claude-fable-5-2 low'])
+  expect(written).toEqual([])
+})
+
+test('while atelier is on, the band says the router is off, on every surface', async ($, on) => {
+  on('command.register', () => ({ value: { command: 'route' } }))
+  on('session.model', () => ({ value: 'claude-fable-5-2' }))
+  on('state.get', (_, e, next) =>
+    isAtelierRead(e) ? { value: { value: true, version: 1 } } : next(e),
+  )
+
+  // A pin is recorded, and the row does not show it.
+  await $.command.run(route('chat'))
+
+  for (const surface of BAND_SURFACES) {
+    const ui = await $.ui.mount({ ...BAND, surface })
+    expect(await rowOf(ui)).toBe(OFF_ROW)
+    // The badge is muted, as the not-routed row has it: dim and in no colour.
+    const badge = await partOf(ui, /EFFORT ROUTER/)
+    expect(badge?.text).toBe(' EFFORT ROUTER ')
+    expect(badge?.props).toMatchObject({ dimColor: true, inverse: true })
+    expect(badge?.props.color).toBeUndefined()
+    const why = await partOf(ui, /atelier is on/)
+    expect(why?.text).toBe(' off · atelier is on')
+    expect(why?.props.dimColor).toBe(true)
+    expect(why?.props.color).toBeUndefined()
+    expect(await ui.find({ type: 'Text', text: /●/ })).toBeUndefined()
+    await ui.unmount()
+  }
+})
+
+test('while atelier is on, the band still yields to a survey', async ($, on) => {
+  on('command.register', () => ({ value: { command: 'route' } }))
+  on('session.model', () => ({ value: 'claude-fable-5-2' }))
+  on('state.get', (_, e, next) =>
+    isAtelierRead(e) ? { value: { value: true, version: 1 } } : next(e),
+  )
+
+  const ui = await $.ui.mount({
+    ...BAND,
+    surface: 'terminal',
+    props: { ...BAND.props, hasSurvey: true },
+  })
+
+  expect(await ui.keepsBeneath()).toBe(true)
+  expect(await ui.find({ type: 'Text', text: /atelier/ })).toBeUndefined()
+  await ui.unmount()
+})
+
+test('on a model that is not routed, the not-routed row wins over the atelier one', async ($, on) => {
+  on('command.register', () => ({ value: { command: 'route' } }))
+  on('session.model', () => ({ value: 'claude-opus-5-5' }))
+  on('state.get', (_, e, next) =>
+    isAtelierRead(e) ? { value: { value: true, version: 1 } } : next(e),
+  )
+
+  for (const surface of BAND_SURFACES) {
+    const ui = await $.ui.mount({ ...BAND, surface })
+    expect(await rowOf(ui)).toBe(
+      ' EFFORT ROUTER  not routed · opus-5-5 · only models matching "fable"',
+    )
+    expect(await ui.find({ type: 'Text', text: /atelier/ })).toBeUndefined()
+    await ui.unmount()
+  }
+
+  // The report says both, atelier first.
+  const lines = (await $.command.run(route())).text?.split('\n') ?? []
+  expect(lines[0]).toBe(OFF_LINE)
+  expect(lines[1]).toBe(
+    'Not routed: this session runs on claude-opus-5-5, and only models matching "fable" are routed. Its messages go through untouched.',
+  )
+  expect(lines[2]).toBe('Mode: impl (main loop at high effort), chosen per message.')
+})
+
+test('the implementer is offered to no model while atelier is on', async ($, on) => {
+  let isAtelierOn: boolean | undefined = true
+  const reached: string[] = []
+  on('state.get', (_, e, next) =>
+    isAtelierRead(e)
+      ? { value: { value: isAtelierOn, version: isAtelierOn === undefined ? 0 : 1 } }
+      : next(e),
+  )
+  // Stands for the engine, which offers every type: records the offers that
+  // reach it.
+  on('agent.offer', (_, e) => {
+    reached.push(e.agent)
+
+    return { isOffered: true }
+  })
+
+  // In a listing or at dispatch, and to resume an implementer.
+  expect(await $.agent.offer(OFFER)).toEqual({ isOffered: false })
+  expect(await $.agent.offer({ ...OFFER, agentId: 'a1' })).toEqual({ isOffered: false })
+
+  // Another type is not effort-router's to answer: its offer goes on.
+  expect(
+    await $.agent.offer({
+      agent: 'Explore',
+      description: 'Finds code.',
+      source: 'built-in',
+      provider: { plugin: 'engine', tier: 'core' },
+    }),
+  ).toEqual({ isOffered: true })
+  expect(reached).toEqual(['Explore'])
+
+  // `/atelier off`: the type is back, with nothing to reload.
+  isAtelierOn = false
+  expect(await $.agent.offer(OFFER)).toEqual({ isOffered: true })
+  expect(await $.agent.offer({ ...OFFER, agentId: 'a1' })).toEqual({ isOffered: true })
+
+  // A value atelier never wrote.
+  isAtelierOn = undefined
+  expect(await $.agent.offer(OFFER)).toEqual({ isOffered: true })
+  expect(reached).toEqual([
+    'Explore',
+    'effort-router:implementer',
+    'effort-router:implementer',
+    'effort-router:implementer',
+  ])
+})
+
+test('the implementer is offered where atelier is not installed', async ($, on) => {
+  const reached: string[] = []
+  on('agent.offer', (_, e) => {
+    reached.push(e.agent)
+
+    return { isOffered: true }
+  })
+
+  expect(await $.agent.offer(OFFER)).toEqual({ isOffered: true })
+  expect(await $.agent.offer({ ...OFFER, agentId: 'a1' })).toEqual({ isOffered: true })
+  expect(
+    await $.agent.offer({
+      agent: 'Explore',
+      description: 'Finds code.',
+      source: 'built-in',
+      provider: { plugin: 'engine', tier: 'core' },
+    }),
+  ).toEqual({ isOffered: true })
+  expect(reached).toEqual([
+    'effort-router:implementer',
+    'effort-router:implementer',
+    'Explore',
+  ])
+})
+
+test("an offer goes through when the read of atelier's value fails", async ($, on) => {
+  let refused = 0
+  on('state.get', (_, e, next) => {
+    if (isAtelierRead(e)) {
+      refused += 1
+      throw new Error('refused')
+    }
+
+    return next(e)
+  })
+  on('agent.offer', () => ({ isOffered: true }))
+
+  expect(await $.agent.offer(OFFER)).toEqual({ isOffered: true })
+  // The value was asked for, and the failed read hid nothing.
+  expect(refused).toBeGreaterThan(0)
+})
+
+test('while atelier is on, the session still registers the command and the implementer', async ($, on) => {
+  const commands: string[] = []
+  const agents: string[] = []
+  on('state.get', (_, e, next) =>
+    isAtelierRead(e) ? { value: { value: true, version: 1 } } : next(e),
+  )
+  on('command.register', (_, e) => {
+    commands.push(e.name)
+
+    return { value: { command: e.name } }
+  })
+  on('session.model', () => ({ value: 'claude-fable-5-2' }))
+  on('agent.register', (_, e) => {
+    agents.push(e.name)
+
+    return { value: { agent: `effort-router:${e.name}` } }
+  })
+  on('session.start', (_, e) => ({ cwd: e.cwd }))
+
+  // atelier may go off later in the session: the offer is what hides the agent.
+  await $.session.start({ cwd: '/', surface: 'terminal', isInteractive: true })
+
+  expect(commands).toEqual(['route'])
+  expect(agents).toEqual(['implementer'])
+})
+
+test('while atelier is on, /route says the router is off and still records a pin', async ($, on) => {
+  let isAtelierOn = true
+  const sent: (TurnStepInput['effort'] | undefined)[] = []
+  const stored: Record<string, unknown> = {}
+  on('command.register', () => ({ value: { command: 'route' } }))
+  on('session.model', () => ({ value: 'claude-fable-5-2' }))
+  on('state.get', (_, e, next) =>
+    isAtelierRead(e) ? { value: { value: isAtelierOn, version: 1 } } : next(e),
+  )
+  on('state.set', (_, e, next) => {
+    stored[e.key] = e.value
+
+    return next(e)
+  })
+  on('turn.step', async function* (_, e) {
+    sent.push(e.effort)
+
+    return ANSWER
+  })
+
+  // The line comes first, and the report follows as it is with atelier off.
+  const shown = (await $.command.run(route())).text?.split('\n') ?? []
+  expect(shown[0]).toBe(OFF_LINE)
+  expect(shown[1]).toBe('Mode: impl (main loop at high effort), chosen per message.')
+  expect(shown[3]).toBe('Last message: no message routed yet.')
+  expect(shown[4]).toBe('Main loop has not run yet.')
+  expect(shown.at(-2)).toBe(
+    'Settings: main fable (chat low, design xhigh, impl high); implementer on opus at high effort; classifier haiku (6000 ms, minimum confidence 0.6). Change them in /config.',
+  )
+  expect(shown.at(-1)).toBe('Usage: /route auto | chat | design | impl')
+  expect(stored).toEqual({})
+
+  const pinned = (await $.command.run(route('chat'))).text?.split('\n') ?? []
+  expect(pinned[0]).toBe(OFF_LINE)
+  expect(pinned[1]).toBe('Mode: chat (main loop at low effort), pinned.')
+  expect(stored).toEqual({ pin: 'chat', mode: 'chat' })
+
+  // `/atelier off`: the pin made meanwhile applies.
+  isAtelierOn = false
+  const back = (await $.command.run(route())).text?.split('\n') ?? []
+  expect(back[0]).toBe('Mode: chat (main loop at low effort), pinned.')
+  for await (const _ of $.turn.step(STEP)) void _
+  expect(sent).toEqual(['low'])
+})
+
+test('atelier read as off: a message is classified and noted as today', async ($, on) => {
+  const asked: string[] = []
+  const sent: (TurnStepInput['effort'] | undefined)[] = []
+  let context: readonly string[] | undefined
+  on('command.register', () => ({ value: { command: 'route' } }))
+  on('session.model', () => ({ value: 'claude-fable-5-2' }))
+  // atelier is installed, and off.
+  on('state.get', (_, e, next) =>
+    isAtelierRead(e) ? { value: { value: false, version: 1 } } : next(e),
+  )
+  on('session.messages', () => ({ value: [] }))
+  on('clock.now', () => ({ value: 1000 }))
+  on('model.complete', (_, e) => {
+    asked.push(e.prompt)
+
+    return { value: { isAnswered: true, text: 'impl 0.9', usage: USAGE } }
+  })
+  on('prompt.submit', (_, e) => {
+    context = e.context
+
+    return { text: e.text, context: e.context }
+  })
+  on('turn.step', async function* (_, e) {
+    sent.push(e.effort)
+
+    return ANSWER
+  })
+
+  await $.command.run(route('chat'))
+  await $.command.run(route('auto'))
+  await $.prompt.submit(typed('refactor the parser into two modules'))
+
+  expect(asked.length).toBe(1)
+  expect(context?.[0]).toContain('effort-router:implementer')
+
+  const ui = await $.ui.mount({ ...BAND, surface: 'terminal' })
+  expect(await rowOf(ui)).toBe(' EFFORT ROUTER  ● impl · high · classifier: impl 0.90 in 0 ms')
+  await ui.unmount()
+
+  for await (const _ of $.turn.step({ ...STEP, effort: 'low' })) void _
+  expect(sent).toEqual(['high'])
+
+  const shown = await $.command.run(route())
+  expect(shown.text?.split('\n')[0]).toBe(
+    'Mode: impl (main loop at high effort), chosen per message.',
+  )
+  expect(shown.text).toContain('Last message: classifier: impl 0.90 in 0 ms.')
+})
+
+test("a read of atelier's value that throws: the router routes as today", async ($, on) => {
+  const asked: string[] = []
+  const sent: (TurnStepInput['effort'] | undefined)[] = []
+  let context: readonly string[] | undefined
+  let refused = 0
+  on('command.register', () => ({ value: { command: 'route' } }))
+  on('session.model', () => ({ value: 'claude-fable-5-2' }))
+  on('state.get', (_, e, next) => {
+    if (isAtelierRead(e)) {
+      refused += 1
+      throw new Error('refused')
+    }
+
+    return next(e)
+  })
+  on('session.messages', () => ({ value: [] }))
+  on('clock.now', () => ({ value: 1000 }))
+  on('model.complete', (_, e) => {
+    asked.push(e.prompt)
+
+    return { value: { isAnswered: true, text: 'impl 0.9', usage: USAGE } }
+  })
+  on('prompt.submit', (_, e) => {
+    context = e.context
+
+    return { text: e.text, context: e.context }
+  })
+  on('turn.step', async function* (_, e) {
+    sent.push(e.effort)
+
+    return ANSWER
+  })
+
+  await $.command.run(route('chat'))
+  await $.command.run(route('auto'))
+  await $.prompt.submit(typed('refactor the parser into two modules'))
+
+  // The value was asked for, and the failed read stopped nothing.
+  expect(refused).toBeGreaterThan(0)
+  expect(asked.length).toBe(1)
+  expect(context?.[0]).toContain('effort-router:implementer')
+
+  const ui = await $.ui.mount({ ...BAND, surface: 'terminal' })
+  expect(await rowOf(ui)).toBe(' EFFORT ROUTER  ● impl · high · classifier: impl 0.90 in 0 ms')
+  await ui.unmount()
+
+  for await (const _ of $.turn.step({ ...STEP, effort: 'low' })) void _
+  expect(sent).toEqual(['high'])
+
+  const shown = await $.command.run(route())
+  expect(shown.text?.split('\n')[0]).toBe(
+    'Mode: impl (main loop at high effort), chosen per message.',
+  )
+})
+
+test('atelier turned on, then off: the router stops, and comes back as it was', async ($, on) => {
+  let isAtelierOn = false
+  let calls = 0
+  let context: readonly string[] | undefined
+  const sent: (TurnStepInput['effort'] | undefined)[] = []
+  on('command.register', () => ({ value: { command: 'route' } }))
+  on('session.model', () => ({ value: 'claude-fable-5-2' }))
+  // Read at each use: what atelier says now, not what it said at the start.
+  on('state.get', (_, e, next) =>
+    isAtelierRead(e) ? { value: { value: isAtelierOn, version: 1 } } : next(e),
+  )
+  on('session.messages', () => ({ value: [] }))
+  on('clock.now', () => ({ value: 1000 }))
+  on('model.complete', () => {
+    calls += 1
+
+    return { value: { isAnswered: true, text: 'impl 0.9', usage: USAGE } }
+  })
+  on('prompt.submit', (_, e) => {
+    context = e.context
+
+    return { text: e.text, context: e.context }
+  })
+  on('turn.step', async function* (_, e) {
+    sent.push(e.effort)
+
+    return ANSWER
+  })
+
+  // The row as a surface draws it now.
+  const row = async () => {
+    const ui = await $.ui.mount({ ...BAND, surface: 'terminal' })
+    const text = await rowOf(ui)
+    await ui.unmount()
+
+    return text
+  }
+
+  await $.prompt.submit(typed('add a retry to the fetch'))
+  expect(calls).toBe(1)
+  expect(context?.[0]).toContain('effort-router:implementer')
+  expect(await row()).toBe(' EFFORT ROUTER  ● impl · high · classifier: impl 0.90 in 0 ms')
+
+  // `/atelier on`.
+  isAtelierOn = true
+  await $.prompt.submit(typed('now cover it with a test'))
+  for await (const _ of $.turn.step({ ...STEP, effort: 'low' })) void _
+  expect(calls).toBe(1)
+  expect(context).toBeUndefined()
+  expect(sent).toEqual(['low'])
+  expect(await row()).toBe(OFF_ROW)
+
+  // `/atelier off`: the mode and the record of the last routed message are
+  // the ones it had.
+  isAtelierOn = false
+  expect(await row()).toBe(' EFFORT ROUTER  ● impl · high · classifier: impl 0.90 in 0 ms')
+  for await (const _ of $.turn.step({ ...STEP, effort: 'low' })) void _
+  expect(sent).toEqual(['low', 'high'])
+  await $.prompt.submit(typed('and a timeout to the retry'))
+  expect(calls).toBe(2)
+  expect(context?.[0]).toContain('effort-router:implementer')
+})
+
+for (const value of ['yes', 1] as const) {
+  // Only `true` is on: any other value, a truthy one too, is not.
+  test(`atelier's value read as ${JSON.stringify(value)}, not true: the router is on as today`, async ($, on) => {
+    const asked: string[] = []
+    const sent: (TurnStepInput['effort'] | undefined)[] = []
+    const reached: string[] = []
+    let context: readonly string[] | undefined
+    on('command.register', () => ({ value: { command: 'route' } }))
+    on('session.model', () => ({ value: 'claude-fable-5-2' }))
+    on('state.get', (_, e, next) =>
+      isAtelierRead(e) ? { value: { value, version: 1 } } : next(e),
+    )
+    on('session.messages', () => ({ value: [] }))
+    on('clock.now', () => ({ value: 1000 }))
+    on('model.complete', (_, e) => {
+      asked.push(e.prompt)
+
+      return { value: { isAnswered: true, text: 'impl 0.9', usage: USAGE } }
+    })
+    on('prompt.submit', (_, e) => {
+      context = e.context
+
+      return { text: e.text, context: e.context }
+    })
+    on('turn.step', async function* (_, e) {
+      sent.push(e.effort)
+
+      return ANSWER
+    })
+    on('agent.offer', (_, e) => {
+      reached.push(e.agent)
+
+      return { isOffered: true }
+    })
+
+    expect(await $.agent.offer(OFFER)).toEqual({ isOffered: true })
+    expect(await $.agent.offer({ ...OFFER, agentId: 'a1' })).toEqual({ isOffered: true })
+    expect(reached).toEqual(['effort-router:implementer', 'effort-router:implementer'])
+
+    await $.command.run(route('chat'))
+    await $.command.run(route('auto'))
+    await $.prompt.submit(typed('refactor the parser into two modules'))
+
+    expect(asked.length).toBe(1)
+    expect(context?.[0]).toContain('effort-router:implementer')
+
+    for (const surface of BAND_SURFACES) {
+      const ui = await $.ui.mount({ ...BAND, surface })
+      expect(await rowOf(ui)).toBe(
+        ' EFFORT ROUTER  ● impl · high · classifier: impl 0.90 in 0 ms',
+      )
+      await ui.unmount()
+    }
+
+    for await (const _ of $.turn.step({ ...STEP, effort: 'low' })) void _
+    expect(sent).toEqual(['high'])
+
+    const shown = await $.command.run(route())
+    expect(shown.text?.split('\n')[0]).toBe(
+      'Mode: impl (main loop at high effort), chosen per message.',
+    )
+  })
+}
+
+test('while atelier is on, each /route argument is still recorded', async ($, on) => {
+  let isAtelierOn = true
+  let calls = 0
+  let stored: Record<string, unknown> = {}
+  on('command.register', () => ({ value: { command: 'route' } }))
+  on('session.model', () => ({ value: 'claude-fable-5-2' }))
+  on('state.get', (_, e, next) =>
+    isAtelierRead(e) ? { value: { value: isAtelierOn, version: 1 } } : next(e),
+  )
+  on('state.set', (_, e, next) => {
+    stored[e.key] = e.value
+
+    return next(e)
+  })
+  on('session.messages', () => ({ value: [] }))
+  on('clock.now', () => ({ value: 1000 }))
+  on('model.complete', () => {
+    calls += 1
+
+    return { value: { isAnswered: true, text: 'chat 0.9', usage: USAGE } }
+  })
+  on('prompt.submit', (_, e) => ({ text: e.text, context: e.context }))
+
+  // What one `/route` writes, and the two lines its answer opens with.
+  const run = async (arg: string) => {
+    stored = {}
+    const lines = (await $.command.run(route(arg))).text?.split('\n') ?? []
+
+    return { stored, lines: lines.slice(0, 2) }
+  }
+
+  expect(await run('design')).toEqual({
+    stored: { pin: 'design', mode: 'design' },
+    lines: [OFF_LINE, 'Mode: design (main loop at xhigh effort), pinned.'],
+  })
+  expect(await run('impl')).toEqual({
+    stored: { pin: 'impl', mode: 'impl' },
+    lines: [OFF_LINE, 'Mode: impl (main loop at high effort), pinned.'],
+  })
+  expect(await run('chat')).toEqual({
+    stored: { pin: 'chat', mode: 'chat' },
+    lines: [OFF_LINE, 'Mode: chat (main loop at low effort), pinned.'],
+  })
+  // The pin is lifted, and the mode stays the one in force, as today.
+  expect(await run('auto')).toEqual({
+    stored: { pin: 'auto' },
+    lines: [OFF_LINE, 'Mode: chat (main loop at low effort), chosen per message.'],
+  })
+
+  // `/atelier off`: the pin lifted meanwhile applies, and the next message is
+  // classified again.
+  isAtelierOn = false
+  const back = await $.command.run(route())
+  expect(back.text?.split('\n')[0]).toBe(
+    'Mode: chat (main loop at low effort), chosen per message.',
+  )
+  await $.prompt.submit(typed('why is the sky blue?'))
+  expect(calls).toBe(1)
+})
+
+// atelier as far as effort-router knows it: the mod that owns `enabled`, and
+// writes it at `/atelier on` and `/atelier off`. Loaded beside effort-router,
+// so the value is held and written as in a session, where answering the read
+// could not show a row drawn again.
+const ATELIER: Plugin = {
+  name: 'atelier',
+  register(on) {
+    on('command.run', { command: 'atelier' }, async ($, e) => {
+      await $.state.set({ plugin: 'atelier', key: 'enabled' } as const, e.args === 'on')
+
+      return { text: '' }
+    })
+  },
+}
+
+// The person turning atelier on or off.
+const atelier = (args: 'on' | 'off') => ({ command: 'atelier', args }) as never
+
+test(
+  'the band on screen is drawn again when atelier flips, and the offer follows',
+  { plugins: [ATELIER] },
+  async ($, on) => {
+    on('command.register', () => ({ value: { command: 'route' } }))
+    on('session.model', () => ({ value: 'claude-fable-5-2' }))
+    // Stands for the engine, which offers every type.
+    on('agent.offer', () => ({ isOffered: true }))
+
+    for (const surface of BAND_SURFACES) {
+      // One band, mounted once: each row below is the same instance drawn again.
+      const ui = await $.ui.mount({ ...BAND, surface })
+      expect(await rowOf(ui)).toBe(' EFFORT ROUTER  ● impl · high')
+      expect(await $.agent.offer(OFFER)).toEqual({ isOffered: true })
+
+      await $.command.run(atelier('on'))
+      expect(await rowOf(ui)).toBe(OFF_ROW)
+      expect(await $.agent.offer(OFFER)).toEqual({ isOffered: false })
+
+      await $.command.run(atelier('off'))
+      expect(await rowOf(ui)).toBe(' EFFORT ROUTER  ● impl · high')
+      expect(await $.agent.offer(OFFER)).toEqual({ isOffered: true })
+      await ui.unmount()
+    }
   },
 )
