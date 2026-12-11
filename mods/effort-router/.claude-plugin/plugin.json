@@ -1,6 +1,6 @@
 {
   "name": "effort-router",
-  "version": "0.5.1",
+  "version": "0.6.0",
   "description": "Classifies each message as discussion, design or implementation, sets the main loop's effort to match without changing its model, and hands implementation to an implementer agent on a second model.",
   "author": { "name": "Zenadi" },
   "license": "MIT",

@@ -1,6 +1,6 @@
 <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1200 900" width="1200" height="900" role="img" aria-labelledby="title desc">
   <title id="title">effort-router: how a message is routed to chat, design or impl</title>
-  <desc id="desc">A railway diagram. A message enters from the left. Slash commands, notifications and empty prompts leave on a spur, untouched. A pinned mode or a bare approval while in impl takes a bypass straight to the switch, with no classifier call. Any other message stops at the classifier, a haiku model at low effort that answers in a few seconds with chat, design or impl and a confidence; at 0.6 or more it throws the switch. An answer below 0.6, a timeout after 6 seconds or a failure leaves the switch where it was, and a new session starts set to impl. The chat line runs the main loop at low effort. The design line, straight on from the switch, runs it at xhigh effort, with no hand-off. The impl line runs it at high effort as an orchestrator, which hands the change to an implementer agent on opus at high effort down a siding and reviews it when it comes back. A board at the bottom shows the band above the prompt: the mode, the model and effort the main loop ran with, and how the last message was routed.</desc>
+  <desc id="desc">A railway diagram. A message enters from the left. Slash commands, notifications and empty prompts leave on a spur, untouched. A pinned mode or a bare approval while in impl takes a bypass straight to the switch, with no classifier call. Any other message stops at the classifier, a haiku model at low effort that answers in a few seconds with chat, design or impl and a confidence; at 0.6 or more it throws the switch. An answer below 0.6, a timeout after 6 seconds or a failure leaves the switch where it was, and a new session starts set to impl. The chat line runs the main loop at low effort. The design line, straight on from the switch, runs it at xhigh effort, with no hand-off. The impl line runs it at high effort as an orchestrator, which hands the change to an implementer agent on opus at high effort down a siding and reviews it when it comes back. A board at the bottom shows the band above the prompt: an EFFORT ROUTER badge, the mode, the model and effort the main loop ran with, and how the last message was routed.</desc>
   <style>
     text { font-family: ui-sans-serif, system-ui, -apple-system, "Segoe UI", sans-serif; }
     .mono { font-family: ui-monospace, SFMono-Regular, "SF Mono", Menlo, Consolas, "Liberation Mono", monospace; }
@@ -11,6 +11,7 @@
     .chat { fill: #0b7a75; }
     .design { fill: #a95300; }
     .impl { fill: #7c3aed; }
+    .claude { fill: #c15f3c; }
     .on { fill: #ffffff; }
     .sleepers { stroke: #d1d9e0; }
     .rail { stroke: #6e7781; }
@@ -30,6 +31,7 @@
       .chat { fill: #2dd4bf; }
       .design { fill: #f0a33a; }
       .impl { fill: #b49cfc; }
+      .claude { fill: #d97757; }
       .on { fill: #0d1117; }
       .sleepers { stroke: #2f363e; }
       .rail { stroke: #8b949e; }
@@ -145,14 +147,22 @@
   <text x="64" y="686" class="mute b" font-size="13" letter-spacing="1.5">THE BAND ABOVE THE PROMPT</text>
   <text x="1136" y="686" class="mute" font-size="14" text-anchor="end">mode · model and effort the main loop ran with · how the last message was routed</text>
   <path d="M64 700 H1136" class="rule" stroke-width="1"/>
-  <text x="64" y="730" class="mono" font-size="16" xml:space="preserve"><tspan class="chat b">● chat</tspan><tspan class="mute"> · fable-5-2 · low · </tspan><tspan class="mute">classifier: chat 0.92 in 1840 ms</tspan></text>
+  <rect x="64" y="715" width="150" height="21" rx="3" class="claude"/>
+  <text x="139" y="730" class="on mono b" font-size="16" text-anchor="middle">EFFORT ROUTER</text>
+  <text x="224" y="730" class="mono" font-size="16" xml:space="preserve"><tspan class="chat b">● chat</tspan><tspan class="mute"> · fable-5-2 · low · </tspan><tspan class="mute">classifier: chat 0.92 in 1840 ms</tspan></text>
   <text x="1136" y="730" class="mute" font-size="14" text-anchor="end">the classifier sent it to chat</text>
-  <text x="64" y="758" class="mono" font-size="16" xml:space="preserve"><tspan class="design b">● design</tspan><tspan class="mute"> · fable-5-2 · xhigh · </tspan><tspan class="mute">classifier: design 0.90 in 1650 ms</tspan></text>
+  <rect x="64" y="743" width="150" height="21" rx="3" class="claude"/>
+  <text x="139" y="758" class="on mono b" font-size="16" text-anchor="middle">EFFORT ROUTER</text>
+  <text x="224" y="758" class="mono" font-size="16" xml:space="preserve"><tspan class="design b">● design</tspan><tspan class="mute"> · fable-5-2 · xhigh · </tspan><tspan class="mute">classifier: design 0.90 in 1650 ms</tspan></text>
   <text x="1136" y="758" class="mute" font-size="14" text-anchor="end">the classifier sent it to design</text>
-  <text x="64" y="786" class="mono" font-size="16" xml:space="preserve"><tspan class="impl b">● impl</tspan><tspan class="mute"> · fable-5-2 · high · </tspan><tspan class="ink">classifier unsure: chat 0.55 &lt; 0.6, kept impl</tspan></text>
-  <text x="1136" y="786" class="mute" font-size="14" text-anchor="end">unsure: the switch stayed on impl</text>
-  <text x="64" y="814" class="mono" font-size="16" xml:space="preserve"><tspan class="impl b">● impl</tspan><tspan class="mute"> · fable-5-2 · high · </tspan><tspan class="ink">classifier timed out (6000 ms), kept impl</tspan></text>
-  <text x="1136" y="814" class="mute" font-size="14" text-anchor="end">too slow: the switch stayed on impl</text>
+  <rect x="64" y="771" width="150" height="21" rx="3" class="claude"/>
+  <text x="139" y="786" class="on mono b" font-size="16" text-anchor="middle">EFFORT ROUTER</text>
+  <text x="224" y="786" class="mono" font-size="16" xml:space="preserve"><tspan class="impl b">● impl</tspan><tspan class="mute"> · fable-5-2 · high · </tspan><tspan class="ink">classifier unsure: chat 0.55 &lt; 0.6, kept impl</tspan></text>
+  <text x="1136" y="786" class="mute" font-size="14" text-anchor="end">unsure: stayed on impl</text>
+  <rect x="64" y="799" width="150" height="21" rx="3" class="claude"/>
+  <text x="139" y="814" class="on mono b" font-size="16" text-anchor="middle">EFFORT ROUTER</text>
+  <text x="224" y="814" class="mono" font-size="16" xml:space="preserve"><tspan class="impl b">● impl</tspan><tspan class="mute"> · fable-5-2 · high · </tspan><tspan class="ink">classifier timed out (6000 ms), kept impl</tspan></text>
+  <text x="1136" y="814" class="mute" font-size="14" text-anchor="end">too slow: stayed on impl</text>
   <text x="48" y="860" class="mute" font-size="14">The main loop keeps its model, <tspan class="mono">main_model</tspan>: only its effort changes, unless you raised it past high. Other subagents keep their own model and effort.</text>
   <g class="motion">
     <g opacity="0">

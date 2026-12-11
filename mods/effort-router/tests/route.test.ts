@@ -46,12 +46,19 @@ const BAND_SURFACES = ['terminal', 'desktop', 'mobile'] as const
 // The parts of a mounted drawing these tests read.
 type Found = { text: string; props: Record<string, unknown> }
 type Drawing = {
+  drawn: () => Promise<{ type: string; children?: unknown[] }>
   find: (query: { type: string; text?: RegExp }) => Promise<Found | undefined>
   findAll: (query: { type: string; text?: RegExp }) => Promise<Found[]>
 }
 
-// The band's row whole: its outermost Text holds every part.
-const rowOf = async (ui: Drawing) => (await ui.find({ type: 'Text' }))?.text
+// A drawn element's text: its strings in document order.
+const textOf = (node: unknown): string =>
+  typeof node === 'string'
+    ? node
+    : ((node as { children?: unknown[] }).children ?? []).map(textOf).join('')
+
+// The band's row whole, read as the surface took it: one it refuses fails the test.
+const rowOf = async (ui: Drawing) => textOf(await ui.drawn())
 
 // The innermost Text showing these words, with its own props.
 const partOf = async (ui: Drawing, text: RegExp) =>
@@ -159,6 +166,8 @@ test('a message is classified and an implementation gets the note', async ($, on
   expect(entered?.kind).toBe('composer')
   expect(asked.length).toBe(1)
   expect(entered?.context?.[0]).toContain('effort-router:implementer')
+  // A follow-up goes back to the implementer that made the change.
+  expect(entered?.context?.[0]).toContain('goes back to that same implementer with SendMessage')
 
   await $.prompt.submit(typed('why is the sky blue?'))
   expect(asked.length).toBe(2)
@@ -456,6 +465,13 @@ test(
 
     expect(registered).toBe(0)
     expect(context).toBeUndefined()
+
+    // The band is the same with or without delegation.
+    for (const surface of BAND_SURFACES) {
+      const ui = await $.ui.mount({ ...BAND, surface })
+      expect(await rowOf(ui)).toBe(' EFFORT ROUTER  ● impl · high · pinned')
+      await ui.unmount()
+    }
   },
 )
 
@@ -474,20 +490,29 @@ test('the band shows the mode and how the classifier routed the message, on ever
 
   // Before any message: the initial mode, nothing routed yet.
   const before = await $.ui.mount({ ...BAND, surface: 'terminal' })
-  expect(await rowOf(before)).toBe('● impl · high')
+  expect(await rowOf(before)).toBe(' EFFORT ROUTER  ● impl · high')
 
   await $.prompt.submit(typed('pourquoi il y a une icone d’alerte ?'))
 
   // The write redrew the row already on screen.
-  expect(await rowOf(before)).toBe('● chat · low · classifier: chat 0.92 in 1840 ms')
+  expect(await rowOf(before)).toBe(
+    ' EFFORT ROUTER  ● chat · low · classifier: chat 0.92 in 1840 ms',
+  )
   await before.unmount()
 
   for (const surface of BAND_SURFACES) {
     const ui = await $.ui.mount({ ...BAND, surface })
 
-    expect(await rowOf(ui)).toBe('● chat · low · classifier: chat 0.92 in 1840 ms')
+    expect(await rowOf(ui)).toBe(
+      ' EFFORT ROUTER  ● chat · low · classifier: chat 0.92 in 1840 ms',
+    )
+    const badge = await partOf(ui, /EFFORT ROUTER/)
+    expect(badge?.text).toBe(' EFFORT ROUTER ')
+    expect(badge?.props).toMatchObject({ color: 'claude', inverse: true, weight: 'bold' })
     const mode = await partOf(ui, /● chat/)
+    expect(mode?.text).toBe('● chat')
     expect(mode?.props).toMatchObject({ color: 'planMode', weight: 'bold' })
+    expect((await partOf(ui, /^ · low$/))?.props.dimColor).toBe(true)
     expect((await partOf(ui, /classifier:/))?.props.dimColor).toBe(true)
     await ui.unmount()
   }
@@ -515,7 +540,7 @@ test(
     for (const surface of BAND_SURFACES) {
       const ui = await $.ui.mount({ ...BAND, surface })
 
-      expect(await rowOf(ui)).toBe('● impl · high')
+      expect(await rowOf(ui)).toBe(' EFFORT ROUTER  ● impl · high')
       await ui.unmount()
     }
 
@@ -553,7 +578,7 @@ test('a timeout is recorded, and the band and /route say so', async ($, on) => {
   for (const surface of BAND_SURFACES) {
     const ui = await $.ui.mount({ ...BAND, surface })
     expect(await rowOf(ui)).toBe(
-      '● impl · high · classifier timed out (6000 ms), kept impl',
+      ' EFFORT ROUTER  ● impl · high · classifier timed out (6000 ms), kept impl',
     )
     const last = await partOf(ui, /timed out/)
     expect(last?.text).toBe('classifier timed out (6000 ms), kept impl')
@@ -618,11 +643,12 @@ test('a pinned mode says so once', async ($, on) => {
   await $.prompt.submit(typed('explain the parser'))
 
   const ui = await $.ui.mount({ ...BAND, surface: 'terminal' })
-  expect(await rowOf(ui)).toBe('● chat · low (pinned)')
+  expect(await rowOf(ui)).toBe(' EFFORT ROUTER  ● chat · low · pinned')
+  expect((await partOf(ui, /pinned/))?.props.dimColor).toBe(true)
 
   // The pin lifted, the band still says how that message was routed.
   await $.command.run(route('auto'))
-  expect(await rowOf(ui)).toBe('● chat · low · pinned')
+  expect(await rowOf(ui)).toBe(' EFFORT ROUTER  ● chat · low · pinned')
   await ui.unmount()
 })
 
@@ -642,7 +668,7 @@ test('a last message an earlier version stored is declined', async ($, on) => {
   on('session.model', () => ({ value: 'claude-fable-5-2' }))
 
   const ui = await $.ui.mount({ ...BAND, surface: 'terminal' })
-  expect(await rowOf(ui)).toBe('● impl · high')
+  expect(await rowOf(ui)).toBe(' EFFORT ROUTER  ● impl · high')
   await ui.unmount()
 })
 
@@ -710,7 +736,7 @@ test('an answer below the minimum confidence keeps the mode in force', async ($,
   for (const surface of BAND_SURFACES) {
     const ui = await $.ui.mount({ ...BAND, surface })
     expect(await rowOf(ui)).toBe(
-      '● impl · high · classifier unsure: chat 0.55 < 0.6, kept impl',
+      ' EFFORT ROUTER  ● impl · high · classifier unsure: chat 0.55 < 0.6, kept impl',
     )
     const last = await partOf(ui, /unsure/)
     expect(last?.text).toBe('classifier unsure: chat 0.55 < 0.6, kept impl')
@@ -833,7 +859,7 @@ test('/route design pins it and the band shows it', async ($, on) => {
   expect(pinned.text).toContain('Usage: /route auto | chat | design | impl')
 
   const ui = await $.ui.mount({ ...BAND, surface: 'terminal' })
-  expect(await rowOf(ui)).toBe('● design · xhigh (pinned)')
+  expect(await rowOf(ui)).toBe(' EFFORT ROUTER  ● design · xhigh · pinned')
   const mode = await partOf(ui, /● design/)
   expect(mode?.props).toMatchObject({ color: 'claude', weight: 'bold' })
   await ui.unmount()
@@ -880,7 +906,7 @@ test('an unsure design answer keeps the mode in force', async ($, on) => {
   expect(context?.[0]).toContain('effort-router:implementer')
   const ui = await $.ui.mount({ ...BAND, surface: 'terminal' })
   expect(await rowOf(ui)).toBe(
-    '● impl · high · classifier unsure: design 0.40 < 0.6, kept impl',
+    ' EFFORT ROUTER  ● impl · high · classifier unsure: design 0.40 < 0.6, kept impl',
   )
   await ui.unmount()
 })
@@ -927,19 +953,19 @@ test('the band shows what the main loop last ran with', async ($, on) => {
     for await (const _ of $.turn.step({ ...STEP, index })) void _
   }
   expect(written).toEqual([{ mode: 'impl', model: 'claude-fable-5-2', effort: 'high' }])
-  expect(await rowOf(ui)).toBe('● impl · fable-5-2 · high')
+  expect(await rowOf(ui)).toBe(' EFFORT ROUTER  ● impl · fable-5-2 · high')
 
   // An effort the person raised shows as it went out.
   for await (const _ of $.turn.step({ ...STEP, effort: 'max' })) void _
-  expect(await rowOf(ui)).toBe('● impl · fable-5-2 · max')
+  expect(await rowOf(ui)).toBe(' EFFORT ROUTER  ● impl · fable-5-2 · max')
   const shown = await $.command.run(route())
   expect(shown.text).toContain('Main loop last ran on claude-fable-5-2 at max effort.')
 
   // Another mode shows its route until its first request.
   await $.command.run(route('chat'))
-  expect(await rowOf(ui)).toBe('● chat · low (pinned)')
+  expect(await rowOf(ui)).toBe(' EFFORT ROUTER  ● chat · low · pinned')
   for await (const _ of $.turn.step(STEP)) void _
-  expect(await rowOf(ui)).toBe('● chat · fable-5-2 · low (pinned)')
+  expect(await rowOf(ui)).toBe(' EFFORT ROUTER  ● chat · fable-5-2 · low · pinned')
   await ui.unmount()
 })
 
@@ -986,7 +1012,14 @@ test('a session on a model that is not routed is left alone and says so', async 
 
   for (const surface of BAND_SURFACES) {
     const ui = await $.ui.mount({ ...BAND, surface })
-    expect(await rowOf(ui)).toBe('○ not routed · opus-5-5 · only models matching "fable"')
+    expect(await rowOf(ui)).toBe(
+      ' EFFORT ROUTER  not routed · opus-5-5 · only models matching "fable"',
+    )
+    // The badge is there, muted: dim and in no colour.
+    const badge = await partOf(ui, /EFFORT ROUTER/)
+    expect(badge?.text).toBe(' EFFORT ROUTER ')
+    expect(badge?.props).toMatchObject({ dimColor: true, inverse: true })
+    expect(badge?.props.color).toBeUndefined()
     const row = await partOf(ui, /not routed/)
     expect(row?.props.dimColor).toBe(true)
     expect(row?.props.color).toBeUndefined()
@@ -1026,7 +1059,9 @@ test('a switch to a routed model draws the band again and routes', async ($, on)
   on('classic.PostModelSwitch', () => ({}))
 
   const ui = await $.ui.mount({ ...BAND, surface: 'terminal' })
-  expect(await rowOf(ui)).toBe('○ not routed · opus-5-5 · only models matching "fable"')
+  expect(await rowOf(ui)).toBe(
+    ' EFFORT ROUTER  not routed · opus-5-5 · only models matching "fable"',
+  )
 
   // `/model fable`: the session now answers with the alias `/model` shows.
   model = 'fable'
@@ -1035,11 +1070,11 @@ test('a switch to a routed model draws the band again and routes', async ($, on)
     from_model: 'claude-opus-5-5',
     to_model: 'claude-fable-5-2',
   })
-  expect(await rowOf(ui)).toBe('● impl · high')
+  expect(await rowOf(ui)).toBe(' EFFORT ROUTER  ● impl · high')
 
   await $.prompt.submit(typed('why is the sky blue?'))
   expect(calls).toBe(1)
-  expect(await rowOf(ui)).toBe('● chat · low · classifier: chat 0.90 in 0 ms')
+  expect(await rowOf(ui)).toBe(' EFFORT ROUTER  ● chat · low · classifier: chat 0.90 in 0 ms')
   await ui.unmount()
 
   const shown = await $.command.run(route())
@@ -1066,7 +1101,7 @@ test(
     expect(context?.[0]).toContain('effort-router:implementer')
 
     const ui = await $.ui.mount({ ...BAND, surface: 'terminal' })
-    expect(await rowOf(ui)).toBe('● impl · high · bare approval, kept impl')
+    expect(await rowOf(ui)).toBe(' EFFORT ROUTER  ● impl · high · bare approval, kept impl')
     await ui.unmount()
   },
 )
@@ -1097,7 +1132,7 @@ test(
     expect(context?.[0]).toContain('effort-router:implementer')
 
     const ui = await $.ui.mount({ ...BAND, surface: 'terminal' })
-    expect(await rowOf(ui)).toBe('● impl · high · classifier: impl 0.90 in 0 ms')
+    expect(await rowOf(ui)).toBe(' EFFORT ROUTER  ● impl · high · classifier: impl 0.90 in 0 ms')
     await ui.unmount()
 
     const shown = await $.command.run(route())
