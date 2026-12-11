@@ -78,7 +78,7 @@ When the classifier was unsure or too slow, the mode was kept and that part of t
 
 effort-router sees by itself when [atelier](../atelier) is on in the session (`/atelier on`) and turns itself off for as long as it is. Nothing to set, and atelier does not need to be installed for effort-router to work.
 
-While it is off there is no classifier call and no note, the main loop keeps the effort you set, and the `effort-router:implementer` agent is withdrawn from the model. The row says so, muted, and `/route` starts with the same explanation; `/route chat` and the others still record a pin, which applies afterwards:
+While it is off there is no classifier call and no note, the main loop keeps the effort you set, and the `effort-router:implementer` agent is withdrawn from the model. The row says so, muted, and `/route` starts with the same explanation, in a report shown to you only and not sent to the model; `/route chat` and the others still record a pin, which applies afterwards:
 
 ```
  EFFORT ROUTER  off · atelier is on

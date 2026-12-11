@@ -1320,7 +1320,8 @@ test('on a model that is not routed, the not-routed row wins over the atelier on
   expect(lines[1]).toBe(
     'Not routed: this session runs on claude-opus-5-5, and only models matching "fable" are routed. Its messages go through untouched.',
   )
-  expect(lines[2]).toBe('Mode: impl (main loop at high effort), chosen per message.')
+  // The Mode line is the atelier one, on a model that is not routed too.
+  expect(lines[2]).toBe('Mode: impl, chosen per message; it applies once atelier is off.')
 })
 
 test('the implementer is offered to no model while atelier is on', async ($, on) => {
@@ -1458,12 +1459,14 @@ test('while atelier is on, /route says the router is off and still records a pin
     return ANSWER
   })
 
-  // The line comes first, and the report follows as it is with atelier off.
+  // The line comes first. The Mode line says when the mode applies, the line
+  // on the main loop is left out, and the rest is as it is with atelier off.
   const shown = (await $.command.run(route())).text?.split('\n') ?? []
   expect(shown[0]).toBe(OFF_LINE)
-  expect(shown[1]).toBe('Mode: impl (main loop at high effort), chosen per message.')
+  expect(shown[1]).toBe('Mode: impl, chosen per message; it applies once atelier is off.')
   expect(shown[3]).toBe('Last message: no message routed yet.')
-  expect(shown[4]).toBe('Main loop has not run yet.')
+  expect(shown.filter(line => line.startsWith('Main loop'))).toEqual([])
+  expect(shown.length).toBe(6)
   expect(shown.at(-2)).toBe(
     'Settings: main fable (chat low, design xhigh, impl high); implementer on opus at high effort; classifier haiku (6000 ms, minimum confidence 0.6). Change them in /config.',
   )
@@ -1472,7 +1475,7 @@ test('while atelier is on, /route says the router is off and still records a pin
 
   const pinned = (await $.command.run(route('chat'))).text?.split('\n') ?? []
   expect(pinned[0]).toBe(OFF_LINE)
-  expect(pinned[1]).toBe('Mode: chat (main loop at low effort), pinned.')
+  expect(pinned[1]).toBe('Mode: chat, pinned; it applies once atelier is off.')
   expect(stored).toEqual({ pin: 'chat', mode: 'chat' })
 
   // `/atelier off`: the pin made meanwhile applies.
@@ -1747,20 +1750,20 @@ test('while atelier is on, each /route argument is still recorded', async ($, on
 
   expect(await run('design')).toEqual({
     stored: { pin: 'design', mode: 'design' },
-    lines: [OFF_LINE, 'Mode: design (main loop at xhigh effort), pinned.'],
+    lines: [OFF_LINE, 'Mode: design, pinned; it applies once atelier is off.'],
   })
   expect(await run('impl')).toEqual({
     stored: { pin: 'impl', mode: 'impl' },
-    lines: [OFF_LINE, 'Mode: impl (main loop at high effort), pinned.'],
+    lines: [OFF_LINE, 'Mode: impl, pinned; it applies once atelier is off.'],
   })
   expect(await run('chat')).toEqual({
     stored: { pin: 'chat', mode: 'chat' },
-    lines: [OFF_LINE, 'Mode: chat (main loop at low effort), pinned.'],
+    lines: [OFF_LINE, 'Mode: chat, pinned; it applies once atelier is off.'],
   })
   // The pin is lifted, and the mode stays the one in force, as today.
   expect(await run('auto')).toEqual({
     stored: { pin: 'auto' },
-    lines: [OFF_LINE, 'Mode: chat (main loop at low effort), chosen per message.'],
+    lines: [OFF_LINE, 'Mode: chat, chosen per message; it applies once atelier is off.'],
   })
 
   // `/atelier off`: the pin lifted meanwhile applies, and the next message is
@@ -1772,6 +1775,543 @@ test('while atelier is on, each /route argument is still recorded', async ($, on
   )
   await $.prompt.submit(typed('why is the sky blue?'))
   expect(calls).toBe(1)
+})
+
+// What `/route` answers, as the engine takes it: the report's lines, and
+// whether the text is for the person alone and so goes in no request.
+const answerOf = (answer: { text?: string; isTextDisplayOnly?: boolean }) => ({
+  lines: answer.text?.split('\n') ?? [],
+  isForPersonOnly: answer.isTextDisplayOnly === true,
+})
+
+// The lines of a report that say what the main loop last ran with.
+const mainLoopLines = (lines: readonly string[]) =>
+  lines.filter(line => line.startsWith('Main loop'))
+
+test('while atelier is on, the /route answer is for the person alone', async ($, on) => {
+  let isAtelierOn: boolean | undefined = true
+  on('command.register', () => ({ value: { command: 'route' } }))
+  on('session.model', () => ({ value: 'claude-fable-5-2' }))
+  on('state.get', (_, e, next) =>
+    isAtelierRead(e)
+      ? { value: { value: isAtelierOn, version: isAtelierOn === undefined ? 0 : 1 } }
+      : next(e),
+  )
+
+  // The bare report and each pin: the design lead reads none of them.
+  for (const arg of [undefined, 'chat', 'design', 'impl', 'auto']) {
+    const answer = answerOf(await $.command.run(route(arg)))
+    expect(answer.lines[0]).toBe(OFF_LINE)
+    expect(answer.isForPersonOnly).toBe(true)
+  }
+
+  // `/atelier off`: the answer is the model's to read again, as today.
+  isAtelierOn = false
+  for (const arg of [undefined, 'chat', 'design', 'impl', 'auto']) {
+    const answer = answerOf(await $.command.run(route(arg)))
+    expect(answer.lines[0]?.startsWith('Mode: ')).toBe(true)
+    expect(answer.isForPersonOnly).toBe(false)
+  }
+
+  // A value atelier never wrote.
+  isAtelierOn = undefined
+  expect(answerOf(await $.command.run(route())).isForPersonOnly).toBe(false)
+
+  // `/atelier on` again: read at each `/route`, not kept from the last one.
+  isAtelierOn = true
+  expect(answerOf(await $.command.run(route())).isForPersonOnly).toBe(true)
+})
+
+test('where atelier is not installed, the /route answer is not for the person alone', async ($, on) => {
+  on('command.register', () => ({ value: { command: 'route' } }))
+  on('session.model', () => ({ value: 'claude-fable-5-2' }))
+
+  for (const arg of [undefined, 'chat', 'design', 'impl', 'auto']) {
+    const answer = answerOf(await $.command.run(route(arg)))
+    expect(answer.lines[0]?.startsWith('Mode: ')).toBe(true)
+    expect(answer.isForPersonOnly).toBe(false)
+  }
+})
+
+test('while atelier is on, the report says when the mode applies and leaves the main loop out', async ($, on) => {
+  let isAtelierOn = false
+  on('command.register', () => ({ value: { command: 'route' } }))
+  on('session.model', () => ({ value: 'claude-fable-5-2' }))
+  on('state.get', (_, e, next) =>
+    isAtelierRead(e) ? { value: { value: isAtelierOn, version: 1 } } : next(e),
+  )
+  on('session.messages', () => ({ value: [] }))
+  on('clock.now', () => ({ value: 1000 }))
+  on('model.complete', () => ({
+    value: { isAnswered: true, text: 'impl 0.9', usage: USAGE },
+  }))
+  on('prompt.submit', (_, e) => ({ text: e.text, context: e.context }))
+  on('turn.step', async function* () {
+    return ANSWER
+  })
+
+  // With atelier off, a routed message and a request of the main loop: the
+  // report then has a classifier call, a last message and a main loop to name.
+  await $.prompt.submit(typed('add a retry to the fetch'))
+  for await (const _ of $.turn.step({ ...STEP, effort: 'low' })) void _
+
+  const off = answerOf(await $.command.run(route())).lines
+  expect(off.length).toBe(6)
+  expect(off[0]).toBe('Mode: impl (main loop at high effort), chosen per message.')
+  expect(off[2]).toBe('Last message: classifier: impl 0.90 in 0 ms.')
+  expect(off[3]).toBe('Main loop last ran on claude-fable-5-2 at high effort.')
+  expect(off[5]).toBe('Usage: /route auto | chat | design | impl')
+  // The classifier figures, the last message, the settings and the usage.
+  const others = [off[1], off[2], off[4], off[5]]
+
+  // `/atelier on`: the mode is named with no effort and as what applies later,
+  // what the main loop last ran with is not said, and every other line stays.
+  isAtelierOn = true
+  const shown = answerOf(await $.command.run(route())).lines
+  expect(shown).toEqual([
+    OFF_LINE,
+    'Mode: impl, chosen per message; it applies once atelier is off.',
+    ...others,
+  ])
+  expect(mainLoopLines(shown)).toEqual([])
+
+  // A pinned mode.
+  for (const mode of ['design', 'chat', 'impl'] as const) {
+    const pinned = answerOf(await $.command.run(route(mode))).lines
+    expect(pinned).toEqual([
+      OFF_LINE,
+      `Mode: ${mode}, pinned; it applies once atelier is off.`,
+      ...others,
+    ])
+    expect(mainLoopLines(pinned)).toEqual([])
+  }
+
+  // The pin lifted: the mode stays the one in force.
+  const lifted = answerOf(await $.command.run(route('auto'))).lines
+  expect(lifted).toEqual([
+    OFF_LINE,
+    'Mode: impl, chosen per message; it applies once atelier is off.',
+    ...others,
+  ])
+
+  // `/atelier off`: the report is the one it was, character for character.
+  isAtelierOn = false
+  expect(answerOf(await $.command.run(route())).lines).toEqual(off)
+  expect(answerOf(await $.command.run(route('design'))).lines).toEqual([
+    'Mode: design (main loop at xhigh effort), pinned.',
+    ...off.slice(1),
+  ])
+})
+
+test('while atelier is on, a main loop that has not run is not reported either', async ($, on) => {
+  let isAtelierOn = true
+  on('command.register', () => ({ value: { command: 'route' } }))
+  on('session.model', () => ({ value: 'claude-fable-5-2' }))
+  on('state.get', (_, e, next) =>
+    isAtelierRead(e) ? { value: { value: isAtelierOn, version: 1 } } : next(e),
+  )
+
+  const shown = answerOf(await $.command.run(route())).lines
+  expect(shown[1]).toBe('Mode: impl, chosen per message; it applies once atelier is off.')
+  expect(mainLoopLines(shown)).toEqual([])
+  expect(shown.includes('Main loop has not run yet.')).toBe(false)
+
+  // `/atelier off`: said as before.
+  isAtelierOn = false
+  const back = answerOf(await $.command.run(route())).lines
+  expect(back[0]).toBe('Mode: impl (main loop at high effort), chosen per message.')
+  expect(mainLoopLines(back)).toEqual(['Main loop has not run yet.'])
+})
+
+test(
+  'while atelier is on, the Mode line names no effort, whatever the settings',
+  { options: { chat_main_effort: 'medium', design_main_effort: 'high', impl_main_effort: 'xhigh' } },
+  async ($, on) => {
+    let isAtelierOn = true
+    on('command.register', () => ({ value: { command: 'route' } }))
+    on('session.model', () => ({ value: 'claude-fable-5-2' }))
+    on('state.get', (_, e, next) =>
+      isAtelierRead(e) ? { value: { value: isAtelierOn, version: 1 } } : next(e),
+    )
+
+    expect(answerOf(await $.command.run(route())).lines[1]).toBe(
+      'Mode: impl, chosen per message; it applies once atelier is off.',
+    )
+    expect(answerOf(await $.command.run(route('chat'))).lines[1]).toBe(
+      'Mode: chat, pinned; it applies once atelier is off.',
+    )
+
+    // `/atelier off`: the effort is named again, the configured one.
+    isAtelierOn = false
+    expect(answerOf(await $.command.run(route())).lines[0]).toBe(
+      'Mode: chat (main loop at medium effort), pinned.',
+    )
+  },
+)
+
+test('while atelier is on, the Mode line is the same on a model that is not routed', async ($, on) => {
+  let isAtelierOn = true
+  on('command.register', () => ({ value: { command: 'route' } }))
+  on('session.model', () => ({ value: 'claude-opus-5-5' }))
+  on('state.get', (_, e, next) =>
+    isAtelierRead(e) ? { value: { value: isAtelierOn, version: 1 } } : next(e),
+  )
+
+  const NOT_ROUTED =
+    'Not routed: this session runs on claude-opus-5-5, and only models matching "fable" are routed. Its messages go through untouched.'
+
+  // A pin: nothing is said of a routed model, atelier being what holds it.
+  const pinned = answerOf(await $.command.run(route('chat')))
+  expect(pinned.lines.slice(0, 3)).toEqual([
+    OFF_LINE,
+    NOT_ROUTED,
+    'Mode: chat, pinned; it applies once atelier is off.',
+  ])
+  expect(mainLoopLines(pinned.lines)).toEqual([])
+  expect(pinned.isForPersonOnly).toBe(true)
+
+  const lifted = answerOf(await $.command.run(route('auto')))
+  expect(lifted.lines.slice(0, 3)).toEqual([
+    OFF_LINE,
+    NOT_ROUTED,
+    'Mode: chat, chosen per message; it applies once atelier is off.',
+  ])
+  expect(mainLoopLines(lifted.lines)).toEqual([])
+  expect(lifted.isForPersonOnly).toBe(true)
+
+  // `/atelier off`: the not-routed report as before, its ending on the pin too.
+  isAtelierOn = false
+  const back = answerOf(await $.command.run(route('chat')))
+  expect(back.lines.slice(0, 2)).toEqual([
+    NOT_ROUTED,
+    'Mode: chat (main loop at low effort), pinned; the pin takes effect only on a routed model.',
+  ])
+  expect(mainLoopLines(back.lines)).toEqual(['Main loop has not run yet.'])
+  expect(back.isForPersonOnly).toBe(false)
+})
+
+// The "Not routed" line of a session on `claude-opus-5-5`, with the settings
+// a test starts with.
+const NOT_ROUTED_OPUS =
+  'Not routed: this session runs on claude-opus-5-5, and only models matching "fable" are routed. Its messages go through untouched.'
+
+test('while atelier is on, the whole report on a model that is not routed is the atelier-off one with the main loop left out', async ($, on) => {
+  let isAtelierOn = false
+  on('command.register', () => ({ value: { command: 'route' } }))
+  on('session.model', () => ({ value: 'claude-opus-5-5' }))
+  on('state.get', (_, e, next) =>
+    isAtelierRead(e) ? { value: { value: isAtelierOn, version: 1 } } : next(e),
+  )
+
+  // With atelier off, the report of a new session on a model that is not
+  // routed: seven lines, the main loop's among them.
+  const off = answerOf(await $.command.run(route())).lines
+  expect(off.length).toBe(7)
+  expect(off[0]).toBe(NOT_ROUTED_OPUS)
+  expect(off[1]).toBe('Mode: impl (main loop at high effort), chosen per message.')
+  expect(off[3]).toBe('Last message: no message routed yet.')
+  expect(off[4]).toBe('Main loop has not run yet.')
+  expect(off[5]).toBe(
+    'Settings: main fable (chat low, design xhigh, impl high); implementer on opus at high effort; classifier haiku (6000 ms, minimum confidence 0.6). Change them in /config.',
+  )
+  expect(off[6]).toBe('Usage: /route auto | chat | design | impl')
+  // The classifier figures, the last message, the settings and the usage.
+  const others = [off[2], off[3], off[5], off[6]]
+
+  // `/atelier on`, the pin on `auto`: every line, and nothing else.
+  isAtelierOn = true
+  expect(answerOf(await $.command.run(route())).lines).toEqual([
+    OFF_LINE,
+    NOT_ROUTED_OPUS,
+    'Mode: impl, chosen per message; it applies once atelier is off.',
+    ...others,
+  ])
+
+  // A pinned mode.
+  for (const mode of ['design', 'chat', 'impl'] as const) {
+    expect(answerOf(await $.command.run(route(mode))).lines).toEqual([
+      OFF_LINE,
+      NOT_ROUTED_OPUS,
+      `Mode: ${mode}, pinned; it applies once atelier is off.`,
+      ...others,
+    ])
+  }
+
+  // `/atelier off`: the report as before, with the pin made meanwhile.
+  isAtelierOn = false
+  expect(answerOf(await $.command.run(route())).lines).toEqual([
+    NOT_ROUTED_OPUS,
+    'Mode: impl (main loop at high effort), pinned; the pin takes effect only on a routed model.',
+    ...off.slice(2),
+  ])
+})
+
+test('while atelier is on, a main loop that ran before is left out on a model that is not routed too', async ($, on) => {
+  let isAtelierOn = false
+  let model = 'claude-fable-5-2'
+  on('command.register', () => ({ value: { command: 'route' } }))
+  on('session.model', () => ({ value: model }))
+  on('state.get', (_, e, next) =>
+    isAtelierRead(e) ? { value: { value: isAtelierOn, version: 1 } } : next(e),
+  )
+  on('session.messages', () => ({ value: [] }))
+  on('clock.now', () => ({ value: 1000 }))
+  on('model.complete', () => ({
+    value: { isAnswered: true, text: 'impl 0.9', usage: USAGE },
+  }))
+  on('prompt.submit', (_, e) => ({ text: e.text, context: e.context }))
+  on('turn.step', async function* () {
+    return ANSWER
+  })
+
+  // On a routed model with atelier off, a routed message and a request of the
+  // main loop: the last request is recorded.
+  await $.prompt.submit(typed('add a retry to the fetch'))
+  for await (const _ of $.turn.step({ ...STEP, effort: 'low' })) void _
+  expect(answerOf(await $.command.run(route())).lines[3]).toBe(
+    'Main loop last ran on claude-fable-5-2 at high effort.',
+  )
+
+  // The session moves to a model that is not routed. With atelier off the
+  // report still says what the main loop last ran with.
+  model = 'claude-opus-5-5'
+  const off = answerOf(await $.command.run(route())).lines
+  expect(off.length).toBe(7)
+  expect(off[0]).toBe(NOT_ROUTED_OPUS)
+  expect(off[1]).toBe('Mode: impl (main loop at high effort), chosen per message.')
+  expect(off[3]).toBe('Last message: classifier: impl 0.90 in 0 ms.')
+  expect(off[4]).toBe('Main loop last ran on claude-fable-5-2 at high effort.')
+  expect(off[5]).toBe(
+    'Settings: main fable (chat low, design xhigh, impl high); implementer on opus at high effort; classifier haiku (6000 ms, minimum confidence 0.6). Change them in /config.',
+  )
+  expect(off[6]).toBe('Usage: /route auto | chat | design | impl')
+  // The classifier figures, the last message, the settings and the usage.
+  const others = [off[2], off[3], off[5], off[6]]
+
+  // `/atelier on`, the pin on `auto`: no line on the main loop, and every
+  // other line as the atelier-off report has it.
+  isAtelierOn = true
+  const shown = answerOf(await $.command.run(route())).lines
+  expect(mainLoopLines(shown)).toEqual([])
+  expect(shown).toEqual([
+    OFF_LINE,
+    NOT_ROUTED_OPUS,
+    'Mode: impl, chosen per message; it applies once atelier is off.',
+    ...others,
+  ])
+
+  // A pinned mode.
+  const pinned = answerOf(await $.command.run(route('chat'))).lines
+  expect(mainLoopLines(pinned)).toEqual([])
+  expect(pinned).toEqual([
+    OFF_LINE,
+    NOT_ROUTED_OPUS,
+    'Mode: chat, pinned; it applies once atelier is off.',
+    ...others,
+  ])
+
+  // `/atelier off`, still pinned: the main loop's line is back, and the Mode
+  // line ends on the routed model again.
+  isAtelierOn = false
+  expect(answerOf(await $.command.run(route())).lines).toEqual([
+    NOT_ROUTED_OPUS,
+    'Mode: chat (main loop at low effort), pinned; the pin takes effect only on a routed model.',
+    ...off.slice(2),
+  ])
+
+  // `/atelier on` again, then the pin lifted: the same, with the mode in force.
+  isAtelierOn = true
+  expect(answerOf(await $.command.run(route())).lines).toEqual(pinned)
+  const lifted = answerOf(await $.command.run(route('auto'))).lines
+  expect(mainLoopLines(lifted)).toEqual([])
+  expect(lifted).toEqual([
+    OFF_LINE,
+    NOT_ROUTED_OPUS,
+    'Mode: chat, chosen per message; it applies once atelier is off.',
+    ...others,
+  ])
+
+  // `/atelier off`, the pin on `auto`.
+  isAtelierOn = false
+  expect(answerOf(await $.command.run(route())).lines).toEqual([
+    NOT_ROUTED_OPUS,
+    'Mode: chat (main loop at low effort), chosen per message.',
+    ...off.slice(2),
+  ])
+})
+
+// A mod beside effort-router that reads atelier's value as effort-router does,
+// and says whether its read was answered or rejected: what the seed of the
+// test below does to a plugin's own `$.state.get`.
+const READER: Plugin = {
+  name: 'reader',
+  register(on) {
+    on('command.run', { command: 'read-atelier' }, async $ => {
+      try {
+        await $.state.get({ plugin: 'atelier', key: 'enabled' } as const)
+
+        return { text: 'answered' }
+      } catch {
+        return { text: 'rejected' }
+      }
+    })
+  },
+}
+
+const readAtelier = { command: 'read-atelier' } as never
+
+test(
+  "a read of atelier's value that is refused: the router is on as where atelier is not installed",
+  { plugins: [READER] },
+  async ($, on) => {
+    const asked: string[] = []
+    const sent: (TurnStepInput['effort'] | undefined)[] = []
+    const reached: string[] = []
+    let context: readonly string[] | undefined
+    let refused = 0
+    on('command.register', () => ({ value: { command: 'route' } }))
+    on('session.model', () => ({ value: 'claude-fable-5-2' }))
+    // The read is refused, not answered: the mod's own `$.state.get` rejects.
+    on('state.get', (_, e, next) => {
+      if (isAtelierRead(e)) {
+        refused += 1
+
+        return { deny: 'refused' } as never
+      }
+
+      return next(e)
+    })
+    on('session.messages', () => ({ value: [] }))
+    on('clock.now', () => ({ value: 1000 }))
+    on('model.complete', (_, e) => {
+      asked.push(e.prompt)
+
+      return { value: { isAnswered: true, text: 'impl 0.9', usage: USAGE } }
+    })
+    on('prompt.submit', (_, e) => {
+      context = e.context
+
+      return { text: e.text, context: e.context }
+    })
+    on('turn.step', async function* (_, e) {
+      sent.push(e.effort)
+
+      return ANSWER
+    })
+    // Stands for the engine, which offers every type.
+    on('agent.offer', (_, e) => {
+      reached.push(e.agent)
+
+      return { isOffered: true }
+    })
+
+    // Whether the value was asked for, and so refused, since the last check: a
+    // surface that never read it would pass for a reason of its own.
+    const wasRefused = () => {
+      const count = refused
+      refused = 0
+
+      return count > 0
+    }
+
+    // The seed does what it stands for: a plugin's read of the value rejects, so
+    // what follows holds only with a mod that takes a failed read as atelier not on.
+    expect((await $.command.run(readAtelier)).text).toBe('rejected')
+    expect(wasRefused()).toBe(true)
+
+    // The implementer is on offer, in a listing and to resume one.
+    expect(await $.agent.offer(OFFER)).toEqual({ isOffered: true })
+    expect(await $.agent.offer({ ...OFFER, agentId: 'a1' })).toEqual({ isOffered: true })
+    expect(reached).toEqual(['effort-router:implementer', 'effort-router:implementer'])
+    expect(wasRefused()).toBe(true)
+
+    // A typed message is classified, and an implementation gets the note.
+    await $.command.run(route('chat'))
+    await $.command.run(route('auto'))
+    wasRefused()
+    await $.prompt.submit(typed('refactor the parser into two modules'))
+    expect(wasRefused()).toBe(true)
+    expect(asked.length).toBe(1)
+    expect(context?.[0]).toContain('effort-router:implementer')
+
+    // The band draws the normal row.
+    for (const surface of BAND_SURFACES) {
+      const ui = await $.ui.mount({ ...BAND, surface })
+      expect(await rowOf(ui)).toBe(
+        ' EFFORT ROUTER  ● impl · high · classifier: impl 0.90 in 0 ms',
+      )
+      expect(await ui.find({ type: 'Text', text: /atelier/ })).toBeUndefined()
+      expect(wasRefused()).toBe(true)
+      await ui.unmount()
+    }
+
+    // The main loop goes out at the mode's effort.
+    wasRefused()
+    for await (const _ of $.turn.step({ ...STEP, effort: 'low' })) void _
+    expect(sent).toEqual(['high'])
+    expect(wasRefused()).toBe(true)
+
+    // `/route` has no "Off:" line, reports as today, and is the model's to read.
+    const shown = answerOf(await $.command.run(route()))
+    expect(wasRefused()).toBe(true)
+    expect(shown.lines[0]).toBe('Mode: impl (main loop at high effort), chosen per message.')
+    expect(shown.lines.filter(line => line.startsWith('Off:'))).toEqual([])
+    expect(shown.lines).toContain('Last message: classifier: impl 0.90 in 0 ms.')
+    expect(mainLoopLines(shown.lines)).toEqual([
+      'Main loop last ran on claude-fable-5-2 at high effort.',
+    ])
+    expect(shown.isForPersonOnly).toBe(false)
+
+    // A pin is answered the same way.
+    const pinned = answerOf(await $.command.run(route('chat')))
+    expect(pinned.lines[0]).toBe('Mode: chat (main loop at low effort), pinned.')
+    expect(pinned.isForPersonOnly).toBe(false)
+  },
+)
+
+test('a pin set while atelier is on does not route the message that follows', async ($, on) => {
+  let calls = 0
+  const entered: { text: string; context?: readonly string[] }[] = []
+  let written: string[] = []
+  on('command.register', () => ({ value: { command: 'route' } }))
+  on('session.model', () => ({ value: 'claude-fable-5-2' }))
+  on('state.get', (_, e, next) =>
+    isAtelierRead(e) ? { value: { value: true, version: 1 } } : next(e),
+  )
+  on('state.set', (_, e, next) => {
+    written.push(e.key)
+
+    return next(e)
+  })
+  on('session.messages', () => ({ value: [] }))
+  on('clock.now', () => ({ value: 1000 }))
+  on('model.complete', () => {
+    calls += 1
+
+    return { value: { isAnswered: true, text: 'impl 0.9', usage: USAGE } }
+  })
+  on('prompt.submit', (_, e) => {
+    entered.push({ text: e.text, context: e.context })
+
+    return { text: e.text, context: e.context }
+  })
+
+  // The pin and the mode are recorded: they apply once atelier is off.
+  await $.command.run(route('impl'))
+  expect(written).toEqual(['pin', 'mode'])
+
+  // With atelier off, a message under a pin to impl gets the note with no
+  // classifier call and is counted in `stats` and `last`: none of it here.
+  written = []
+  await $.prompt.submit(typed('add a retry to the fetch'))
+  await $.prompt.submit(typed('vas-y'))
+
+  expect(calls).toBe(0)
+  expect(entered.map(prompt => prompt.text)).toEqual(['add a retry to the fetch', 'vas-y'])
+  expect(entered.map(prompt => prompt.context)).toEqual([undefined, undefined])
+  expect(
+    written.filter(key => ['stats', 'last', 'mode', 'pin'].includes(key)),
+  ).toEqual([])
 })
 
 // atelier as far as effort-router knows it: the mod that owns `enabled`, and
