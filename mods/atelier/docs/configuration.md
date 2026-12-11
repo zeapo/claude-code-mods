@@ -9,8 +9,13 @@ project's toolchains off its manifests and sets the tests, the paths and the
 tester teams from them (see [Detection](#detection)). `/atelier init` writes
 that same config to `.atelier/atelier.yml`, with every key and what it means,
 for you to change; from then on the file is what counts. The mod has no row
-in `/config`. The file and `.atelier/specs/` are meant to be committed;
-`.atelier/runs/` and `.atelier/worktrees/` are kept out of git by a `.atelier/.gitignore` the mod writes. A key left out keeps its default, and a
+in `/config`. The file is meant to be committed. Everything else under
+`.atelier/` (specs, runs, worktrees) is kept out of git by a
+`.atelier/.gitignore` the mod writes: `*`, `!.gitignore`, `!*.yml`, so only the
+`.gitignore` and the yml files are left in. An older file gets those three
+lines appended; a file that already has a `*` line is yours and is left alone.
+To version the specs, add `!specs/` and `!specs/**` after the mod's lines.
+What git already tracks stays tracked. A key left out keeps its default, and a
 key or value the mod cannot read is named by `/atelier status`.
 
 | Key | Default | Meaning |

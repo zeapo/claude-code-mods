@@ -7,7 +7,8 @@ This page is the long version of the [README](../README.md): what happens at eac
 1. `/atelier on` makes the main loop the design lead for the session. It
    is given its brief once, and each of your messages then carries one line
    saying where things stand, a line for each run under way. Without the command the session is an ordinary
-   one, and effort-router acts as usual.
+   one, and effort-router acts as usual. With it, effort-router turns itself off for
+   as long as atelier is on.
 2. **Design.** The lead works the design out with you and writes it to
    `.atelier/specs/<slug>.md`, with the other artifacts of the design beside it in
    `.atelier/specs/<slug>/`: diagrams, the decisions taken and what was rejected,
